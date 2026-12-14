@@ -140,18 +140,18 @@ String formatTokens(uint32_t tokens) {
 }
 
 uint16_t statusColor(const SessionInfo& session) {
-    // Строгая цветовая схема:
+    // Цветовая схема:
     //   активные Act  — голубой;
     //   активные Plan — жёлтый;
-    //   завершённые/остановленные (DONE/CANCEL/IDLE/STOP) — зелёный;
-    //   ошибка (ERROR) — красный.
+    //   завершённые/остановленные (DONE/IDLE/STOP) — зелёный;
+    //   ошибка/отмена (ERROR/CANCEL) — красный.
     if (session.active) {
         if (session.mode == "plan") {
             return COLOR_PLAN;
         }
         return COLOR_ACT;
     }
-    if (session.status == "failed") {
+    if (session.status == "failed" || session.status == "cancelled") {
         return COLOR_ERROR;
     }
     return COLOR_DONE;
@@ -282,11 +282,11 @@ void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y) {
     uint16_t cardBackground = COLOR_CARD;
     uint16_t cardBorder = COLOR_BORDER;
     if (!session.active) {
-        if (session.status == "failed") {
+        if (session.status == "failed" || session.status == "cancelled") {
             cardBackground = COLOR_ERROR_BG;
             cardBorder = COLOR_ERROR_BORDER;
         } else {
-            // Все завершённые/остановленные задачи — с зелёным оттенком фона.
+            // Завершённые/остановленные задачи — с зелёным оттенком фона.
             cardBackground = COLOR_DONE_BG;
             cardBorder = COLOR_DONE_BORDER;
         }
@@ -428,6 +428,17 @@ bool parseSnapshot(const String& line, IncomingSnapshot& out) {
     out.recentCount = readSessions(
         doc["recent"].as<JsonArray>(), out.recent, UI_MAX_RECENT
     );
+    out.supersededCount = 0;
+    JsonArray superseded = doc["superseded"].as<JsonArray>();
+    for (JsonVariant item : superseded) {
+        if (out.supersededCount >= UI_MAX_SUPERSEDED) {
+            break;
+        }
+        const char* id = item | "";
+        if (id[0] != 0) {
+            out.superseded[out.supersededCount++] = id;
+        }
+    }
     return true;
 }
 
@@ -445,6 +456,15 @@ void copyPayload(SessionInfo& destination, const SessionInfo& source) {
     destination.pid = source.pid;
     destination.durationSec = source.durationSec;
     destination.tokens = source.tokens;
+}
+
+bool isSuperseded(const IncomingSnapshot& incoming, const String& id) {
+    for (uint8_t i = 0; i < incoming.supersededCount; ++i) {
+        if (incoming.superseded[i] == id) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int findStateIndex(const MonitorSnapshot& state, const String& id) {
@@ -496,9 +516,25 @@ bool shouldPrecede(const SessionInfo& left, const SessionInfo& right) {
 
 void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
                    uint32_t nowMs) {
+    // 0. Удаляем сессии, замещённые Reset Chat (сервер прислал superseded).
+    uint8_t kept = 0;
+    for (uint8_t read = 0; read < state.sessionCount; ++read) {
+        if (isSuperseded(incoming, state.sessions[read].sessionId)) {
+            continue;
+        }
+        if (kept != read) {
+            state.sessions[kept] = state.sessions[read];
+        }
+        ++kept;
+    }
+    state.sessionCount = kept;
+
     // 1. Обновляем/добавляем активные сессии.
     for (uint8_t i = 0; i < incoming.activeCount; ++i) {
         const SessionInfo& source = incoming.active[i];
+        if (isSuperseded(incoming, source.sessionId)) {
+            continue;
+        }
         int index = findStateIndex(state, source.sessionId);
         if (index < 0) {
             if (state.sessionCount < UI_MAX_SESSIONS) {

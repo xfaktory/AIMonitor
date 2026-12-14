@@ -6,6 +6,7 @@
 #define UI_MAX_SESSIONS 16
 #define UI_MAX_INCOMING 12
 #define UI_MAX_RECENT 8
+#define UI_MAX_SUPERSEDED 8
 #define UI_PAGE_SIZE 3
 #define UI_SCREEN_W 480
 #define UI_SCREEN_H 320
@@ -36,6 +37,9 @@ struct IncomingSnapshot {
     SessionInfo active[UI_MAX_INCOMING];
     uint8_t recentCount = 0;
     SessionInfo recent[UI_MAX_RECENT];
+    // ID сессий, замещённых Reset Chat: их нужно убрать с экрана.
+    uint8_t supersededCount = 0;
+    String superseded[UI_MAX_SUPERSEDED];
 };
 
 // Состояние устройства: активные + удержанные завершённые.

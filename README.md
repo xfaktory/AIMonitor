@@ -7,7 +7,7 @@
 а для USB-режима работает `host/cline_serial_bridge.py`.
 
 ```
-[Cline Session Monitor]  TCP :65036 ── Wi-Fi (TCP, напрямую) ──► WT32-SC01 Plus
+[Cline Session Monitor]  TCP :63536 ── Wi-Fi (TCP, напрямую) ──► WT32-SC01 Plus
         │ JSON-снимок
         └──► [cline_serial_bridge.py] ── COM/USB-CDC ──────────► WT32-SC01 Plus
 ```
@@ -26,16 +26,21 @@
   остановки и показывается вместе с причиной: `2m 10s · завершена`;
 - **остановленные задачи (включая завершённые) — в начале списка**, активные
   ниже; внутри групп новые остановки выше;
-- **цветовые маркеры состояния** (строгая схема):
-  - **зелёный** — все завершённые и остановленные задачи (`DONE`, `CANCEL`,
-    `IDLE`, `STOP`): зелёный маркер, бейдж и зелёный оттенок фона карточки;
-  - **красный** — ошибка (`ERROR`): красный маркер, бейдж и красноватый фон;
+- **цветовые маркеры состояния**:
+  - **зелёный** — завершённые и остановленные задачи (`DONE`, `IDLE`, `STOP`):
+    зелёный маркер, бейдж и зелёный оттенок фона карточки;
+  - **красный** — ошибка и отмена (`ERROR`, `CANCEL`): красный маркер, бейдж
+    и красноватый фон карточки;
   - **голубой** — активная сессия в режиме **Act**: маркер, бейдж `LIVE`/`STALE`,
     бейдж `ACT` и таймер;
   - **жёлтый** — активная сессия в режиме **Plan**: маркер, бейдж `LIVE`/`STALE`,
     бейдж `PLAN` и таймер;
 - остановленная сессия висит **10 минут** с причиной остановки, затем
   исчезает. Если она снова становится активной — таймер сбрасывается;
+- если сервер пометил отменённую сессию как замещённую Reset Chat
+  (`superseded[]`), она сразу удаляется с экрана и не остаётся «призраком»;
+- задача, у которой ассистент уже выдал финальный ответ, приходит как
+  завершённая (`DONE`), а не `LIVE`;
 - при обновлении не более 5 секунд назад в футере отображается
   «обновлено сейчас», затем счётчик секунд/минут/часов;
 - листание: тап по экрану или автоматически каждые 5 с;
@@ -98,7 +103,7 @@ py host\cline_serial_bridge.py --dry-run --once
 значка).
 
 - TCP-порт берётся из `%APPDATA%\ClineSessionMonitor\settings.json`
-  (поле `tcp_port`, сейчас закреплён **65036**) или `--tcp-port`.
+  (поле `tcp_port`, сейчас закреплён **63536**) или `--tcp-port`.
 - Приложение Cline Monitor должно быть запущено (его TCP-сервер отдаёт
   снимок при подключении).
 - `--dry-run` печатает JSON без записи в COM-порт — удобно для проверки.
@@ -119,7 +124,7 @@ ESP32-S3 настраивается **из приложения Cline Monitor п
 2. В Cline Monitor нажмите «WiFi ESP». Диалог **сам находит** плату, открывает
    COM-порт, запрашивает `hello` и сразу сканирует сети Wi-Fi.
 3. В диалоге показан **адрес TCP-сервера** Cline Monitor (LAN IPv4 и порт
-   `65036`). Он будет передан устройству вместе с параметрами сети.
+   `63536`). Он будет передан устройству вместе с параметрами сети.
 4. Выберите сеть (или введите скрытый SSID), введите пароль и нажмите
    **«Сохранить и подключить»**.
 5. После ответа «ESP подключён…» с IP-адресом USB-мост больше не нужен:
@@ -154,11 +159,12 @@ Cline Monitor в трее.
 Одна строка JSON на снимок, окончание `\n`, UTF-8. Пример (сокращён):
 
 ```json
-{"protocol":"cline-monitor","version":2,"generated_at":"...","host":"PC","port":65036,"count":1,"live_count":1,"recent_count":2,"recent_window_seconds":900,"sessions":[{"session_id":"...","status":"running","effective_status":"running","is_live":true,"pid":15276,"title":"нужно написать приложение…","workspace_root":"C:/workspace/clineMonitor","model":"deepseek-v4.1-flash","action_mode":"act","stop_reason":"","stop_reason_text":"","duration_seconds":4500.0,"total_tokens":21360}],"recent":[{"session_id":"...","status":"cancelled","effective_status":"cancelled","action_mode":"plan","stop_reason":"cancelled","stop_reason_text":"отменена","ended_at":"..."}]}
+{"protocol":"cline-monitor","version":2,"generated_at":"...","host":"PC","port":63536,"count":1,"live_count":1,"recent_count":2,"recent_window_seconds":900,"superseded":[],"sessions":[{"session_id":"...","status":"running","effective_status":"running","is_live":true,"pid":15276,"title":"нужно написать приложение…","workspace_root":"C:/workspace/clineMonitor","model":"deepseek-v4.1-flash","action_mode":"act","stop_reason":"","stop_reason_text":"","duration_seconds":4500.0,"total_tokens":21360}],"recent":[{"session_id":"...","status":"cancelled","effective_status":"cancelled","action_mode":"plan","stop_reason":"cancelled","stop_reason_text":"отменена","ended_at":"..."}]}
 ```
 
-Прошивка разбирает `count`, `live_count`, `port`, `sessions[]` (активные)
-и `recent[]` (остановленные за последние 15 минут). Поля сессии:
+Прошивка разбирает `count`, `live_count`, `port`, `sessions[]` (активные),
+`recent[]` (остановленные за последние 15 минут) и `superseded[]` (ID сессий,
+замещённых Reset Chat, — удаляются из состояния экрана). Поля сессии:
 `session_id`, `title`, `workspace_root`, `model`, `effective_status`,
 `is_live`, `pid`, `request_duration_seconds` (время последнего запроса;
 если поля нет — используется `duration_seconds`), `total_tokens`,
@@ -176,9 +182,9 @@ Cline Monitor в трее.
 | Команда | Ответ |
 |---|---|
 | `{"cmd":"hello"}` | `{"event":"hello","fw":"aimonitor","version":2,"chip":"ESP32-S3","mac":"...","wifi":{"configured":false,"state":"unconfigured",...}}` |
-| `{"cmd":"status"}` | `{"event":"status",...,"wifi":{"configured":true,"state":"connected","ssid":"...","ip":"192.168.1.55","rssi":-61,"host":"192.168.1.177","port":65036,"last_data_age":1,"transport":"wifi"}}` |
+| `{"cmd":"status"}` | `{"event":"status",...,"wifi":{"configured":true,"state":"connected","ssid":"...","ip":"192.168.1.55","rssi":-61,"host":"192.168.1.177","port":63536,"last_data_age":1,"transport":"wifi"}}` |
 | `{"cmd":"wifi_scan"}` | `{"event":"wifi_scan","count":13,"networks":[{"ssid":"...","rssi":-61,"open":false},...]}` (до 20 сетей, сортировка по RSSI) |
-| `{"cmd":"wifi_config","ssid":"...","password":"...","host":"192.168.1.177","port":65036}` | `{"event":"wifi_config","ok":true,...}`; далее состояние опрашивается через `status` (`connecting` → `connected`/`failed`) |
+| `{"cmd":"wifi_config","ssid":"...","password":"...","host":"192.168.1.177","port":63536}` | `{"event":"wifi_config","ok":true,...}`; далее состояние опрашивается через `status` (`connecting` → `connected`/`failed`) |
 | `{"cmd":"wifi_forget"}` | `{"event":"wifi_forget","ok":true,...}` — удаляет SSID/пароль из NVS |
 
 Поля `wifi.state`: `unconfigured`, `connecting`, `connected`, `failed`.
@@ -192,7 +198,7 @@ Cline Monitor в трее.
 ```
 ALIVE 25
 OK active=2 recent=1 total=3 done=1 first=1 sprite=1 via=usb
-WIFI autoconnect ssid=... server=192.168.1.177:65036
+WIFI autoconnect ssid=... server=192.168.1.177:63536
 WIFI retry 30
 ERR parse len=...
 ```
