@@ -1,0 +1,728 @@
+#include "ui.hpp"
+
+#include <ArduinoJson.h>
+#include <stdio.h>
+
+#include "font_unifont_cyrillic.h"
+
+namespace {
+
+constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+constexpr uint16_t COLOR_BG = rgb565(9, 14, 26);
+constexpr uint16_t COLOR_HEADER = rgb565(17, 27, 48);
+constexpr uint16_t COLOR_CARD = rgb565(24, 37, 62);
+constexpr uint16_t COLOR_BORDER = rgb565(48, 66, 98);
+constexpr uint16_t COLOR_TEXT = rgb565(240, 245, 252);
+constexpr uint16_t COLOR_MUTED = rgb565(154, 170, 194);
+constexpr uint16_t COLOR_ACCENT = rgb565(56, 189, 248);
+constexpr uint16_t COLOR_LIVE = rgb565(52, 211, 153);
+constexpr uint16_t COLOR_STALE = rgb565(245, 180, 70);
+constexpr uint16_t COLOR_ERROR = rgb565(248, 113, 113);
+constexpr uint16_t COLOR_ERROR_BG = rgb565(56, 24, 30);
+constexpr uint16_t COLOR_ERROR_BORDER = rgb565(150, 50, 58);
+constexpr uint16_t COLOR_DONE = rgb565(34, 197, 94);
+constexpr uint16_t COLOR_DONE_BG = rgb565(17, 58, 41);
+constexpr uint16_t COLOR_DONE_BORDER = rgb565(36, 130, 78);
+constexpr uint16_t COLOR_PLAN = rgb565(250, 204, 21);
+constexpr uint16_t COLOR_ACT = rgb565(56, 189, 248);
+
+constexpr int CARD_X = 10;
+constexpr int CARD_W = UI_SCREEN_W - 20;
+constexpr int CARD_H = 62;
+constexpr int CARD_GAP = 6;
+constexpr int CARD_Y = 94;
+constexpr uint32_t LINK_TIMEOUT_MS = 10000;
+
+// U8g2 Unifont 16px: Latin + Cyrillic.
+const lgfx::U8g2font BODY(u8g2_font_unifont_t_cyrillic);
+const lgfx::IFont* const FONT_BOLD12 = &lgfx::fonts::FreeSansBold12pt7b;
+const lgfx::IFont* const FONT_BOLD18 = &lgfx::fonts::FreeSansBold18pt7b;
+
+LGFX_Sprite canvas;
+bool canvasInitialized = false;
+bool canvasReady = false;
+
+bool ensureCanvas() {
+    if (canvasInitialized) {
+        return canvasReady;
+    }
+    canvasInitialized = true;
+    canvas.setColorDepth(16);
+    canvas.setPsram(true);
+    canvasReady = canvas.createSprite(UI_SCREEN_W, UI_SCREEN_H) != nullptr;
+    if (!canvasReady) {
+        canvas.deleteSprite();
+        canvas.setPsram(false);
+        canvasReady = canvas.createSprite(UI_SCREEN_W, UI_SCREEN_H) != nullptr;
+    }
+    return canvasReady;
+}
+
+void useBody(lgfx::LovyanGFX* gfx, uint16_t color) {
+    gfx->setFont(&BODY);
+    gfx->setTextColor(color);
+    gfx->setTextDatum(lgfx::textdatum_t::top_left);
+}
+
+void useFont(lgfx::LovyanGFX* gfx, const lgfx::IFont* font, uint16_t color) {
+    gfx->setFont(font);
+    gfx->setTextColor(color);
+    gfx->setTextDatum(lgfx::textdatum_t::top_left);
+}
+
+String clipText(lgfx::LovyanGFX* gfx, const String& text, int maxWidth) {
+    if (text.length() == 0 || gfx->textWidth(text.c_str()) <= maxWidth) {
+        return text;
+    }
+    String cut = text;
+    while (cut.length() > 0 &&
+           gfx->textWidth((cut + "...").c_str()) > maxWidth) {
+        int pos = cut.length() - 1;
+        while (pos > 0 && ((uint8_t)cut[pos] & 0xC0) == 0x80) {
+            --pos;
+        }
+        cut.remove(pos);
+    }
+    return cut + "...";
+}
+
+String formatAge(uint32_t nowMs, uint32_t stampMs) {
+    if (stampMs == 0) {
+        return "—";
+    }
+    const uint32_t ageMs = nowMs - stampMs;
+    const uint32_t age = ageMs / 1000;
+    char buf[24];
+    if (ageMs <= 5000) {
+        snprintf(buf, sizeof(buf), "сейчас");
+    } else if (age < 60) {
+        snprintf(buf, sizeof(buf), "%lu с", (unsigned long)age);
+    } else if (age < 3600) {
+        snprintf(buf, sizeof(buf), "%lu мин", (unsigned long)(age / 60));
+    } else {
+        snprintf(buf, sizeof(buf), "%lu ч", (unsigned long)(age / 3600));
+    }
+    return String(buf);
+}
+
+String formatDuration(float seconds) {
+    if (seconds < 0.0f) {
+        return String("—");
+    }
+    uint32_t total = (uint32_t)seconds;
+    char buf[24];
+    if (total < 60) {
+        snprintf(buf, sizeof(buf), "%lus", (unsigned long)total);
+    } else if (total < 3600) {
+        snprintf(buf, sizeof(buf), "%lum %02lus",
+                 (unsigned long)(total / 60), (unsigned long)(total % 60));
+    } else {
+        snprintf(buf, sizeof(buf), "%luh %02lum",
+                 (unsigned long)(total / 3600),
+                 (unsigned long)((total % 3600) / 60));
+    }
+    return String(buf);
+}
+
+String formatTokens(uint32_t tokens) {
+    char buf[24];
+    if (tokens >= 1000000UL) {
+        snprintf(buf, sizeof(buf), "%.1fM tok", tokens / 1000000.0);
+    } else if (tokens >= 1000UL) {
+        snprintf(buf, sizeof(buf), "%.1fk tok", tokens / 1000.0);
+    } else {
+        snprintf(buf, sizeof(buf), "%lu tok", (unsigned long)tokens);
+    }
+    return String(buf);
+}
+
+uint16_t statusColor(const SessionInfo& session) {
+    // Строгая цветовая схема:
+    //   активные Act  — голубой;
+    //   активные Plan — жёлтый;
+    //   завершённые/остановленные (DONE/CANCEL/IDLE/STOP) — зелёный;
+    //   ошибка (ERROR) — красный.
+    if (session.active) {
+        if (session.mode == "plan") {
+            return COLOR_PLAN;
+        }
+        return COLOR_ACT;
+    }
+    if (session.status == "failed") {
+        return COLOR_ERROR;
+    }
+    return COLOR_DONE;
+}
+
+const char* statusBadge(const SessionInfo& session) {
+    if (session.active) {
+        return session.live ? "LIVE" : "STALE";
+    }
+    if (session.status == "failed") {
+        return "ERROR";
+    }
+    if (session.status == "cancelled") {
+        return "CANCEL";
+    }
+    if (session.status == "idle") {
+        return "IDLE";
+    }
+    if (session.status == "completed") {
+        return "DONE";
+    }
+    return "STOP";
+}
+
+const char* modeBadge(const SessionInfo& session) {
+    if (session.mode == "plan") {
+        return "PLAN";
+    }
+    if (session.mode == "act") {
+        return "ACT";
+    }
+    return "";
+}
+
+uint16_t modeColor(const SessionInfo& session) {
+    if (session.active) {
+        return statusColor(session);
+    }
+    return COLOR_MUTED;
+}
+
+void drawCentered(lgfx::LovyanGFX* gfx, const String& text, int y,
+                  uint16_t color, const lgfx::IFont* font = nullptr) {
+    if (font != nullptr) {
+        useFont(gfx, font, color);
+    } else {
+        useBody(gfx, color);
+    }
+    int x = (UI_SCREEN_W - gfx->textWidth(text.c_str())) / 2;
+    gfx->drawString(text.c_str(), x, y);
+}
+
+// Монохромная Wi-Fi иконка 24x16 (MSB-first), цвет задаётся при отрисовке.
+const uint8_t WIFI_ICON[] = {
+    0x00, 0x7E, 0x00, 0x03, 0xFF, 0xC0, 0x0F, 0x00,
+    0xF0, 0x1C, 0x00, 0x38, 0x70, 0x00, 0x0E, 0x60,
+    0xFF, 0x06, 0x03, 0xC3, 0xC0, 0x07, 0x00, 0xE0,
+    0x0C, 0x00, 0x30, 0x00, 0x3C, 0x00, 0x00, 0xFF,
+    0x00, 0x00, 0xC3, 0x00, 0x00, 0x18, 0x00, 0x00,
+    0x18, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
+};
+constexpr int WIFI_ICON_W = 24;
+constexpr int WIFI_ICON_H = 16;
+
+// Wi-Fi в правом верхнем углу: статус цветом, уровень сигнала — полосками.
+void drawWifiIndicator(lgfx::LovyanGFX* gfx, const WifiUiInfo& wifi) {
+    uint16_t color = COLOR_ERROR;
+    int bars = 0;
+    bool crossed = false;
+    switch (wifi.state) {
+        case WifiUiState::Connected:
+            color = COLOR_DONE;
+            if (wifi.rssi < 0) {
+                if (wifi.rssi >= -60) {
+                    bars = 4;
+                } else if (wifi.rssi >= -70) {
+                    bars = 3;
+                } else if (wifi.rssi >= -80) {
+                    bars = 2;
+                } else {
+                    bars = 1;
+                }
+            }
+            break;
+        case WifiUiState::Connecting:
+            color = COLOR_STALE;
+            break;
+        case WifiUiState::Failed:
+            color = COLOR_ERROR;
+            break;
+        default:
+            // Не настроено: красная перечёркнутая иконка.
+            color = COLOR_ERROR;
+            crossed = true;
+            break;
+    }
+
+    constexpr int ICON_X = 442;
+    constexpr int ICON_Y = 12;
+    constexpr int BARS_X = 414;
+    constexpr int BARS_BOTTOM = 32;
+    if (wifi.state == WifiUiState::Connected) {
+        for (int i = 0; i < 4; ++i) {
+            const int barHeight = 5 + i * 3;
+            gfx->fillRect(
+                BARS_X + i * 6, BARS_BOTTOM - barHeight, 4, barHeight,
+                i < bars ? COLOR_DONE : COLOR_DONE_BORDER
+            );
+        }
+    }
+
+    gfx->drawBitmap(ICON_X, ICON_Y, WIFI_ICON, WIFI_ICON_W, WIFI_ICON_H, color);
+    if (crossed) {
+        // Тёмная подложка отделяет красную перечёркивающую линию от иконки.
+        gfx->drawLine(ICON_X + 2, ICON_Y + 1, ICON_X + 22, ICON_Y + 15,
+                      COLOR_HEADER);
+        gfx->drawLine(ICON_X + 3, ICON_Y + 1, ICON_X + 23, ICON_Y + 15,
+                      COLOR_HEADER);
+        gfx->drawLine(ICON_X + 2, ICON_Y + 1, ICON_X + 22, ICON_Y + 15,
+                      color);
+        gfx->drawLine(ICON_X + 3, ICON_Y + 1, ICON_X + 23, ICON_Y + 15,
+                      color);
+    }
+}
+
+void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y) {
+    const uint16_t accent = statusColor(session);
+    uint16_t cardBackground = COLOR_CARD;
+    uint16_t cardBorder = COLOR_BORDER;
+    if (!session.active) {
+        if (session.status == "failed") {
+            cardBackground = COLOR_ERROR_BG;
+            cardBorder = COLOR_ERROR_BORDER;
+        } else {
+            // Все завершённые/остановленные задачи — с зелёным оттенком фона.
+            cardBackground = COLOR_DONE_BG;
+            cardBorder = COLOR_DONE_BORDER;
+        }
+    }
+    gfx->fillRoundRect(CARD_X, y, CARD_W, CARD_H, 8, cardBackground);
+    gfx->drawRoundRect(CARD_X, y, CARD_W, CARD_H, 8, cardBorder);
+    gfx->fillRoundRect(CARD_X + 2, y + 8, 5, CARD_H - 16, 2, accent);
+
+    useBody(gfx, COLOR_TEXT);
+    gfx->drawString(
+        clipText(gfx, session.title, CARD_W - 235).c_str(),
+        CARD_X + 16, y + 5
+    );
+
+    const String badge = statusBadge(session);
+    useBody(gfx, accent);
+    const int badgeW = gfx->textWidth(badge.c_str());
+    const int badgeX = CARD_X + CARD_W - 14 - badgeW;
+    gfx->drawString(badge.c_str(), badgeX, y + 5);
+
+    const char* mode = modeBadge(session);
+    if (mode[0] != '\0') {
+        useBody(gfx, modeColor(session));
+        const int modeW = gfx->textWidth(mode);
+        gfx->drawString(mode, badgeX - 10 - modeW, y + 5);
+    }
+
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString(
+        clipText(gfx, session.workspace, CARD_W - 210).c_str(),
+        CARD_X + 16, y + 24
+    );
+    if (session.model.length() > 0) {
+        const String model = clipText(gfx, session.model, 170);
+        const int modelW = gfx->textWidth(model.c_str());
+        gfx->drawString(
+            model.c_str(), CARD_X + CARD_W - 14 - modelW, y + 24
+        );
+    }
+
+    char meta[64];
+    snprintf(meta, sizeof(meta), "PID %ld", (long)session.pid);
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString(meta, CARD_X + 16, y + 43);
+
+    const String durationText = formatDuration(session.durationSec);
+    if (session.active) {
+        useBody(gfx, accent);
+        gfx->drawString(durationText.c_str(), CARD_X + 100, y + 43);
+    } else {
+        useBody(gfx, accent);
+        String reason = session.reason.length() > 0
+            ? session.reason
+            : "остановлена";
+        // Остановленная/завершённая карточка: зафиксированное время
+        // последнего запроса + причина остановки.
+        String summary = reason;
+        if (session.durationSec >= 0.0f) {
+            summary = durationText + " · " + reason;
+        }
+        gfx->drawString(
+            clipText(gfx, summary, 210).c_str(),
+            CARD_X + 100, y + 43
+        );
+    }
+
+    const String tokens = formatTokens(session.tokens);
+    const int tokensW = gfx->textWidth(tokens.c_str());
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString(tokens.c_str(), CARD_X + CARD_W - 14 - tokensW, y + 43);
+}
+
+}  // namespace
+
+namespace {
+
+void readSession(JsonObject item, SessionInfo& session) {
+    const char* id = item["session_id"] | "";
+    const char* title = item["title"] | "";
+    const char* workspace = item["workspace_root"] | "";
+    const char* model = item["model"] | "";
+    const char* mode = item["action_mode"] | "";
+    const char* reason = item["stop_reason_text"] | "";
+    const char* status = item["effective_status"] | "";
+    if (status[0] == '\0') {
+        status = item["status"] | "";
+    }
+    session.sessionId = id;
+    session.title = title;
+    session.workspace = workspace;
+    session.model = model;
+    session.mode = mode;
+    session.reason = reason;
+    session.status = status;
+    session.live = item["is_live"].as<bool>();
+    session.pid = item["pid"].as<int32_t>();
+    float requestDuration = item["request_duration_seconds"] | -1.0f;
+    if (requestDuration < 0.0f) {
+        // Совместимость со старым сервером без request_duration_seconds.
+        requestDuration = item["duration_seconds"] | -1.0f;
+    }
+    session.durationSec = requestDuration;
+    session.tokens = item["total_tokens"].as<uint32_t>();
+}
+
+uint8_t readSessions(JsonArray array, SessionInfo* destination,
+                     uint8_t capacity) {
+    if (array.isNull()) {
+        return 0;
+    }
+    uint8_t count = 0;
+    for (JsonObject item : array) {
+        if (count >= capacity) {
+            break;
+        }
+        readSession(item, destination[count]);
+        if (destination[count].sessionId.length() > 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+}  // namespace
+
+bool parseSnapshot(const String& line, IncomingSnapshot& out) {
+    JsonDocument doc;
+    const DeserializationError error = deserializeJson(doc, line);
+    if (error) {
+        return false;
+    }
+
+    out.count = doc["count"].as<uint32_t>();
+    out.liveCount = doc["live_count"].as<uint32_t>();
+    out.port = doc["port"].as<uint32_t>();
+    out.activeCount = readSessions(
+        doc["sessions"].as<JsonArray>(), out.active, UI_MAX_INCOMING
+    );
+    out.recentCount = readSessions(
+        doc["recent"].as<JsonArray>(), out.recent, UI_MAX_RECENT
+    );
+    return true;
+}
+
+namespace {
+
+void copyPayload(SessionInfo& destination, const SessionInfo& source) {
+    destination.sessionId = source.sessionId;
+    destination.title = source.title;
+    destination.workspace = source.workspace;
+    destination.model = source.model;
+    destination.status = source.status;
+    destination.mode = source.mode;
+    destination.reason = source.reason;
+    destination.live = source.live;
+    destination.pid = source.pid;
+    destination.durationSec = source.durationSec;
+    destination.tokens = source.tokens;
+}
+
+int findStateIndex(const MonitorSnapshot& state, const String& id) {
+    for (uint8_t i = 0; i < state.sessionCount; ++i) {
+        if (state.sessions[i].sessionId == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int findIncomingIndex(const IncomingSnapshot& incoming,
+                      const SessionInfo* list, uint8_t count,
+                      const String& id) {
+    (void)incoming;
+    for (uint8_t i = 0; i < count; ++i) {
+        if (list[i].sessionId == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int oldestInactiveIndex(const MonitorSnapshot& state) {
+    int result = -1;
+    uint32_t oldest = UINT32_MAX;
+    for (uint8_t i = 0; i < state.sessionCount; ++i) {
+        const SessionInfo& session = state.sessions[i];
+        if (!session.active && session.completedAt < oldest) {
+            oldest = session.completedAt;
+            result = i;
+        }
+    }
+    return result;
+}
+
+bool shouldPrecede(const SessionInfo& left, const SessionInfo& right) {
+    if (left.active != right.active) {
+        // Остановленные (включая завершённые) — в начале списка.
+        return !left.active;
+    }
+    if (left.active) {
+        return left.live && !right.live;
+    }
+    return left.completedAt > right.completedAt;
+}
+
+}  // namespace
+
+void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
+                   uint32_t nowMs) {
+    // 1. Обновляем/добавляем активные сессии.
+    for (uint8_t i = 0; i < incoming.activeCount; ++i) {
+        const SessionInfo& source = incoming.active[i];
+        int index = findStateIndex(state, source.sessionId);
+        if (index < 0) {
+            if (state.sessionCount < UI_MAX_SESSIONS) {
+                index = state.sessionCount++;
+            } else {
+                index = oldestInactiveIndex(state);
+                if (index < 0) {
+                    index = state.sessionCount - 1;
+                }
+            }
+        }
+        SessionInfo& destination = state.sessions[index];
+        copyPayload(destination, source);
+        destination.active = true;
+        destination.seenActive = true;
+        destination.completedAt = 0;
+        destination.reason = "";
+        if (destination.status.length() == 0) {
+            destination.status = "running";
+        }
+    }
+
+    // 2. Обновляем причины и помечаем исчезнувшие активные как завершённые.
+    for (uint8_t i = 0; i < state.sessionCount; ++i) {
+        SessionInfo& destination = state.sessions[i];
+        const int activeIndex = findIncomingIndex(
+            incoming, incoming.active, incoming.activeCount,
+            destination.sessionId
+        );
+        const int recentIndex = findIncomingIndex(
+            incoming, incoming.recent, incoming.recentCount,
+            destination.sessionId
+        );
+
+        if (destination.active) {
+            if (activeIndex >= 0) {
+                continue;
+            }
+            destination.active = false;
+            destination.live = false;
+            destination.completedAt = nowMs;
+            if (recentIndex >= 0) {
+                copyPayload(destination, incoming.recent[recentIndex]);
+                destination.active = false;
+                destination.live = false;
+                destination.completedAt = nowMs;
+            }
+            if (destination.status.length() == 0) {
+                destination.status = "stopped";
+            }
+            if (destination.reason.length() == 0) {
+                destination.reason = "остановлена";
+            }
+        } else if (recentIndex >= 0) {
+            const uint32_t completedAt = destination.completedAt;
+            copyPayload(destination, incoming.recent[recentIndex]);
+            destination.active = false;
+            destination.live = false;
+            destination.completedAt = completedAt > 0 ? completedAt : nowMs;
+            if (destination.status.length() == 0) {
+                destination.status = "stopped";
+            }
+            if (destination.reason.length() == 0) {
+                destination.reason = "остановлена";
+            }
+        }
+    }
+
+    // 3. Удаляем завершённые, которые висят дольше 10 минут.
+    uint8_t write = 0;
+    for (uint8_t read = 0; read < state.sessionCount; ++read) {
+        const SessionInfo& session = state.sessions[read];
+        if (!session.active && session.completedAt != 0 &&
+            (uint32_t)(nowMs - session.completedAt) >=
+                RETAIN_COMPLETED_MS) {
+            continue;
+        }
+        if (write != read) {
+            state.sessions[write] = state.sessions[read];
+        }
+        ++write;
+    }
+    state.sessionCount = write;
+
+    // 4. Активные сверху, завершённые — по времени остановки.
+    for (uint8_t i = 1; i < state.sessionCount; ++i) {
+        SessionInfo item = state.sessions[i];
+        int j = i - 1;
+        while (j >= 0 && shouldPrecede(item, state.sessions[j])) {
+            state.sessions[j + 1] = state.sessions[j];
+            --j;
+        }
+        state.sessions[j + 1] = item;
+    }
+
+    uint32_t completed = 0;
+    for (uint8_t i = 0; i < state.sessionCount; ++i) {
+        if (!state.sessions[i].active) {
+            ++completed;
+        }
+    }
+    state.completedCount = completed;
+    state.count = incoming.count;
+    state.liveCount = incoming.liveCount;
+    state.port = incoming.port;
+    state.receivedAt = nowMs;
+    state.valid = true;
+    state.timedOut = false;
+}
+
+uint8_t uiPageCount(const MonitorSnapshot& snapshot) {
+    if (snapshot.sessionCount == 0) {
+        return 1;
+    }
+    return (snapshot.sessionCount + UI_PAGE_SIZE - 1) / UI_PAGE_SIZE;
+}
+
+bool uiCanvasActive() {
+    ensureCanvas();
+    return canvasReady;
+}
+
+void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
+            uint8_t page, const WifiUiInfo& wifi, uint32_t nowMs) {
+    const bool spriteReady = ensureCanvas();
+    lgfx::LovyanGFX* gfx = spriteReady
+        ? static_cast<lgfx::LovyanGFX*>(&canvas)
+        : static_cast<lgfx::LovyanGFX*>(&tft);
+    gfx->fillScreen(COLOR_BG);
+
+    // Header -----------------------------------------------------------
+    gfx->fillRect(0, 0, UI_SCREEN_W, 40, COLOR_HEADER);
+    useFont(gfx, FONT_BOLD12, COLOR_ACCENT);
+    gfx->drawString("CLINE", 12, 7);
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString("monitor", 72, 12);
+
+    // Wi-Fi indicator in the top-right corner --------------------------
+    drawWifiIndicator(gfx, wifi);
+
+    // Counts -----------------------------------------------------------
+    char countText[16];
+    snprintf(countText, sizeof(countText), "%lu",
+             (unsigned long)snapshot.count);
+    useFont(gfx, FONT_BOLD18, COLOR_TEXT);
+    gfx->drawString(countText, 14, 44);
+    useBody(gfx, COLOR_TEXT);
+    gfx->drawString("активных", 60, 50);
+
+    String liveText = "живых " + String(snapshot.liveCount);
+    if (snapshot.completedCount > 0) {
+        liveText += " · завершено " + String(snapshot.completedCount);
+    }
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString(clipText(gfx, liveText, 400).c_str(), 60, 68);
+
+    // Cards ------------------------------------------------------------
+    const uint8_t pages = uiPageCount(snapshot);
+    if (page >= pages) {
+        page = 0;
+    }
+    if (snapshot.sessionCount == 0) {
+        const char* title = "Ожидание данных";
+        const char* subtitle = "USB-мост или Wi-Fi в Cline Monitor";
+        if (snapshot.valid) {
+            title = "Нет активных сессий";
+            subtitle = "Cline не сообщает о запущенных задачах";
+        } else if (snapshot.timedOut) {
+            title = "Данные устарели";
+            subtitle = "Список очищен: нет обновлений от Cline";
+        }
+        drawCentered(gfx, title, 150, COLOR_TEXT, FONT_BOLD12);
+        drawCentered(gfx, subtitle, 182, COLOR_MUTED);
+        drawCentered(gfx, "JSON-снимки по USB или Wi-Fi", 204, COLOR_ACCENT);
+    } else {
+        const uint8_t first = page * UI_PAGE_SIZE;
+        for (uint8_t slot = 0; slot < UI_PAGE_SIZE; ++slot) {
+            const uint8_t index = first + slot;
+            if (index >= snapshot.sessionCount) {
+                break;
+            }
+            drawCard(gfx, snapshot.sessions[index],
+                     CARD_Y + slot * (CARD_H + CARD_GAP));
+        }
+    }
+
+    // Footer -----------------------------------------------------------
+    const bool fresh = snapshot.valid &&
+        (nowMs - snapshot.receivedAt < LINK_TIMEOUT_MS);
+    const bool stale = snapshot.valid && !fresh;
+    useBody(gfx, stale ? COLOR_ERROR : COLOR_MUTED);
+    const String ageText = snapshot.valid
+        ? "обновлено " + formatAge(nowMs, snapshot.receivedAt)
+        : "нет данных";
+    gfx->drawString(ageText.c_str(), 12, 300);
+
+    if (pages > 1) {
+        useBody(gfx, COLOR_MUTED);
+        gfx->drawString("тап", 208, 300);
+        const String pageText = "стр. " + String(page + 1) + "/" +
+                                String(pages);
+        const int pageW = gfx->textWidth(pageText.c_str());
+        gfx->drawString(pageText.c_str(), UI_SCREEN_W - 12 - pageW, 300);
+    }
+
+    if (spriteReady) {
+        canvas.pushSprite(&tft, 0, 0);
+    }
+}
+
+void uiSplash(LGFX_SC01Plus& tft, const char* line1, const char* line2) {
+    const bool spriteReady = ensureCanvas();
+    lgfx::LovyanGFX* gfx = spriteReady
+        ? static_cast<lgfx::LovyanGFX*>(&canvas)
+        : static_cast<lgfx::LovyanGFX*>(&tft);
+    gfx->fillScreen(COLOR_BG);
+    gfx->fillRect(0, 0, UI_SCREEN_W, 40, COLOR_HEADER);
+    useFont(gfx, FONT_BOLD12, COLOR_ACCENT);
+    gfx->drawString("CLINE", 12, 7);
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString("monitor", 72, 12);
+    drawCentered(gfx, line1, 130, COLOR_TEXT, FONT_BOLD12);
+    drawCentered(gfx, line2, 170, COLOR_MUTED);
+    if (spriteReady) {
+        canvas.pushSprite(&tft, 0, 0);
+    }
+}

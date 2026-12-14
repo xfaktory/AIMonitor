@@ -1,0 +1,11 @@
+.pio/
+.pioenvs/
+.piolibdeps/
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+build.log
+build.err
+upload.log
+upload.err
