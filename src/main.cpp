@@ -1,10 +1,8 @@
-// WT32-SC01 Plus firmware: Cline Monitor via USB-CDC and/or Wi-Fi.
+// WT32-SC01 Plus firmware: Cline Monitor over Wi-Fi.
 //
-// Data path:
-//   * USB-CDC: host/cline_serial_bridge.py sends one JSON snapshot per line.
-//   * Wi-Fi: the board polls the Cline Monitor TCP server directly.
-// Configuration is done over USB-CDC with small {"cmd":...} JSON lines;
-// Wi-Fi credentials and the server endpoint are stored in NVS.
+// Data path: the board polls the Cline Monitor TCP server directly and parses
+// one JSON snapshot per connection. Wi-Fi credentials and the server endpoint
+// are stored in NVS; setup commands come as small {"cmd":...} JSON lines.
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -36,8 +34,9 @@ constexpr uint32_t WIFI_POLL_MS = 2000;
 constexpr uint32_t WIFI_RETRY_MS = 30000;
 constexpr uint32_t SERVER_RETRY_MS = 30000;
 constexpr uint32_t WIFI_FRESH_MS = 10000;
+constexpr uint32_t SERVER_FRESH_MS = 10000;
 constexpr uint32_t WIFI_FAIL_MS = 25000;
-constexpr uint16_t DEFAULT_SERVER_PORT = 65036;
+constexpr uint16_t DEFAULT_SERVER_PORT = 63536;
 
 LGFX_SC01Plus tft;
 MonitorSnapshot snapshot;
@@ -53,6 +52,9 @@ uint16_t serverPort = DEFAULT_SERVER_PORT;
 volatile bool wifiConfigured = false;
 volatile bool wifiScanInProgress = false;
 volatile uint32_t lastWifiDataAt = 0;
+volatile bool serverConnecting = false;
+volatile bool serverReachable = false;
+volatile bool serverFailed = false;
 uint32_t wifiConnectStarted = 0;
 SemaphoreHandle_t netMutex = nullptr;
 String pendingWifiLine;
@@ -204,7 +206,7 @@ void sendStatus(const char* eventName, bool ok = false) {
     wifi["port"] = serverPort;
     wifi["last_data_age"] =
         lastWifiDataAt ? (int32_t)((millis() - lastWifiDataAt) / 1000) : -1;
-    wifi["transport"] = wifiTransportActive() ? "wifi" : "usb";
+    wifi["transport"] = wifiTransportActive() ? "wifi" : "none";
     sendJson(doc);
 }
 
@@ -303,6 +305,9 @@ void applyWifiConfig(const String& ssid, const String& password,
         pendingWifiLine = "";
         pendingWifiLineReady = false;
         lastWifiDataAt = 0;
+        serverConnecting = false;
+        serverReachable = false;
+        serverFailed = false;
         giveNet();
     }
     preferences.putString("ssid", ssid);
@@ -448,6 +453,9 @@ void handleControlLine(const String& line) {
             pendingWifiLine = "";
             pendingWifiLineReady = false;
             lastWifiDataAt = 0;
+            serverConnecting = false;
+            serverReachable = false;
+            serverFailed = false;
             giveNet();
         }
         if (wifiHardwareReady) {
@@ -546,6 +554,9 @@ bool fetchTcpSnapshot(const String& host, uint16_t port, String& out) {
 void wifiClientTask(void*) {
     for (;;) {
         if (!wifiConfigured || wifiScanInProgress || !wifiConnected()) {
+            serverConnecting = false;
+            serverReachable = false;
+            serverFailed = false;
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
@@ -557,10 +568,15 @@ void wifiClientTask(void*) {
             port = serverPort;
             giveNet();
         }
+        serverConnecting = true;
         String line;
-        if (host.isEmpty() || port == 0 ||
-            !fetchTcpSnapshot(host, port, line)) {
+        const bool fetched = !host.isEmpty() && port != 0 &&
+                             fetchTcpSnapshot(host, port, line);
+        serverConnecting = false;
+        if (!fetched) {
             // Сервер недоступен/ошибка подключения — следующая попытка через 30 с.
+            serverReachable = false;
+            serverFailed = true;
             vTaskDelay(pdMS_TO_TICKS(SERVER_RETRY_MS));
             continue;
         }
@@ -570,6 +586,8 @@ void wifiClientTask(void*) {
             lastWifiDataAt = millis();
             giveNet();
         }
+        serverReachable = true;
+        serverFailed = false;
         vTaskDelay(pdMS_TO_TICKS(WIFI_POLL_MS));
     }
 }
@@ -597,7 +615,7 @@ void processSnapshotLine(const String& line, bool viaWifi) {
         "OK active=%u recent=%u total=%u done=%u first=%d sprite=%d via=%s\n",
         (unsigned)incoming.activeCount, (unsigned)incoming.recentCount,
         (unsigned)snapshot.sessionCount, (unsigned)snapshot.completedCount,
-        first ? 1 : 0, uiCanvasActive() ? 1 : 0, viaWifi ? "wifi" : "usb"
+        first ? 1 : 0, uiCanvasActive() ? 1 : 0, viaWifi ? "wifi" : "none"
     );
 }
 
@@ -665,6 +683,40 @@ WifiUiInfo currentWifiUiInfo() {
     return info;
 }
 
+ServerUiInfo currentServerUiInfo() {
+    ServerUiInfo info;
+    if (!wifiHardwareReady) {
+        info.state = ServerUiState::Failed;
+        return info;
+    }
+    if (!wifiConfigured || serverHost.isEmpty() || serverPort == 0) {
+        info.state = ServerUiState::Unconfigured;
+        return info;
+    }
+    if (!wifiConnected()) {
+        info.state = strcmp(wifiStateText(), "failed") == 0
+            ? ServerUiState::Failed
+            : ServerUiState::Connecting;
+        return info;
+    }
+    const uint32_t now = millis();
+    if (serverReachable && lastWifiDataAt != 0 &&
+        (uint32_t)(now - lastWifiDataAt) < SERVER_FRESH_MS) {
+        info.state = ServerUiState::Connected;
+        return info;
+    }
+    if (serverConnecting) {
+        info.state = ServerUiState::Connecting;
+        return info;
+    }
+    if (lastWifiDataAt == 0 && !serverFailed) {
+        info.state = ServerUiState::Connecting;
+        return info;
+    }
+    info.state = ServerUiState::Failed;
+    return info;
+}
+
 }  // namespace
 }  // namespace
 
@@ -685,7 +737,7 @@ void setup() {
     tft.init();
     tft.setRotation(SCREEN_ROTATION);
     tft.fillScreen(TFT_BLACK);
-    uiSplash(tft, "CLINE monitor", wifiConfigured ? "Wi-Fi / USB" : "USB-CDC");
+    uiSplash(tft, "CLINE monitor", wifiConfigured ? "Wi-Fi" : "Wi-Fi не настроен");
 
     const uint32_t now = millis();
     lastAliveAt = now;
@@ -765,7 +817,7 @@ void loop() {
     }
 
     if (dirty || (uint32_t)(now - lastDrawAt) >= REDRAW_MS) {
-        uiDraw(tft, snapshot, page, currentWifiUiInfo(), now);
+        uiDraw(tft, snapshot, page, currentWifiUiInfo(), currentServerUiInfo(), now);
         lastDrawAt = now;
         dirty = false;
     }

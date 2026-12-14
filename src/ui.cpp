@@ -277,6 +277,44 @@ void drawWifiIndicator(lgfx::LovyanGFX* gfx, const WifiUiInfo& wifi) {
     }
 }
 
+// Иконка соединения с TCP-сервером Cline Monitor (рядом с уровнем Wi-Fi).
+void drawServerIndicator(lgfx::LovyanGFX* gfx, const ServerUiInfo& server) {
+    uint16_t color = COLOR_ERROR;
+    bool crossed = false;
+    switch (server.state) {
+        case ServerUiState::Connected:
+            color = COLOR_DONE;
+            break;
+        case ServerUiState::Connecting:
+            color = COLOR_STALE;
+            break;
+        case ServerUiState::Failed:
+            color = COLOR_ERROR;
+            break;
+        default:
+            color = COLOR_ERROR;
+            crossed = true;
+            break;
+    }
+
+    constexpr int X = 386;
+    constexpr int Y = 12;
+    constexpr int W = 20;
+    constexpr int H = 16;
+    gfx->drawRoundRect(X, Y, W, H, 3, color);
+    gfx->drawFastHLine(X + 2, Y + 8, W - 4, color);
+    gfx->fillCircle(X + 5, Y + 4, 1, color);
+    gfx->fillCircle(X + 5, Y + 12, 1, color);
+    gfx->drawFastHLine(X + 8, Y + 4, 7, color);
+    gfx->drawFastHLine(X + 8, Y + 12, 7, color);
+    if (crossed) {
+        gfx->drawLine(X + 1, Y + 2, X + W - 2, Y + H - 2, COLOR_HEADER);
+        gfx->drawLine(X + 2, Y + 2, X + W - 1, Y + H - 2, COLOR_HEADER);
+        gfx->drawLine(X + 1, Y + 2, X + W - 2, Y + H - 2, color);
+        gfx->drawLine(X + 2, Y + 2, X + W - 1, Y + H - 2, color);
+    }
+}
+
 void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y) {
     const uint16_t accent = statusColor(session);
     uint16_t cardBackground = COLOR_CARD;
@@ -658,7 +696,8 @@ bool uiCanvasActive() {
 }
 
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
-            uint8_t page, const WifiUiInfo& wifi, uint32_t nowMs) {
+            uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
+            uint32_t nowMs) {
     const bool spriteReady = ensureCanvas();
     lgfx::LovyanGFX* gfx = spriteReady
         ? static_cast<lgfx::LovyanGFX*>(&canvas)
@@ -672,7 +711,8 @@ void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
     useBody(gfx, COLOR_MUTED);
     gfx->drawString("monitor", 72, 12);
 
-    // Wi-Fi indicator in the top-right corner --------------------------
+    // Server connection + Wi-Fi indicators in the top-right corner ------
+    drawServerIndicator(gfx, server);
     drawWifiIndicator(gfx, wifi);
 
     // Counts -----------------------------------------------------------
@@ -698,7 +738,7 @@ void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
     }
     if (snapshot.sessionCount == 0) {
         const char* title = "Ожидание данных";
-        const char* subtitle = "USB-мост или Wi-Fi в Cline Monitor";
+        const char* subtitle = "Подключение к серверу Cline Monitor";
         if (snapshot.valid) {
             title = "Нет активных сессий";
             subtitle = "Cline не сообщает о запущенных задачах";
@@ -708,7 +748,7 @@ void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
         }
         drawCentered(gfx, title, 150, COLOR_TEXT, FONT_BOLD12);
         drawCentered(gfx, subtitle, 182, COLOR_MUTED);
-        drawCentered(gfx, "JSON-снимки по USB или Wi-Fi", 204, COLOR_ACCENT);
+        drawCentered(gfx, "Cline Monitor по Wi-Fi", 204, COLOR_ACCENT);
     } else {
         const uint8_t first = page * UI_PAGE_SIZE;
         for (uint8_t slot = 0; slot < UI_PAGE_SIZE; ++slot) {

@@ -69,6 +69,18 @@ struct WifiUiInfo {
     int32_t rssi = 0;
 };
 
+// Состояние соединения с TCP-сервером Cline Monitor.
+enum class ServerUiState : uint8_t {
+    Unconfigured,
+    Connecting,
+    Connected,
+    Failed,
+};
+
+struct ServerUiInfo {
+    ServerUiState state = ServerUiState::Unconfigured;
+};
+
 // Разбирает одну JSON-строку снимка Cline Monitor.
 bool parseSnapshot(const String& line, IncomingSnapshot& out);
 
@@ -84,7 +96,8 @@ bool uiCanvasActive();
 
 // Рисует экран в полноэкранный sprite (PSRAM) либо напрямую.
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
-            uint8_t page, const WifiUiInfo& wifi, uint32_t nowMs);
+            uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
+            uint32_t nowMs);
 
 // Экран загрузки/ожидания данных.
 void uiSplash(LGFX_SC01Plus& tft, const char* line1, const char* line2);
