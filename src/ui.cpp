@@ -695,6 +695,14 @@ bool uiCanvasActive() {
     return canvasReady;
 }
 
+void drawHeaderTitle(lgfx::LovyanGFX* gfx) {
+    useFont(gfx, FONT_BOLD12, COLOR_ACCENT);
+    const int clineWidth = gfx->textWidth("CLINE");
+    gfx->drawString("CLINE", 12, 7);
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString("monitor", 12 + clineWidth + 4, 12);
+}
+
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
             uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
             uint32_t nowMs) {
@@ -706,10 +714,7 @@ void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
 
     // Header -----------------------------------------------------------
     gfx->fillRect(0, 0, UI_SCREEN_W, 40, COLOR_HEADER);
-    useFont(gfx, FONT_BOLD12, COLOR_ACCENT);
-    gfx->drawString("CLINE", 12, 7);
-    useBody(gfx, COLOR_MUTED);
-    gfx->drawString("monitor", 72, 12);
+    drawHeaderTitle(gfx);
 
     // Server connection + Wi-Fi indicators in the top-right corner ------
     drawServerIndicator(gfx, server);
@@ -792,10 +797,7 @@ void uiSplash(LGFX_SC01Plus& tft, const char* line1, const char* line2) {
         : static_cast<lgfx::LovyanGFX*>(&tft);
     gfx->fillScreen(COLOR_BG);
     gfx->fillRect(0, 0, UI_SCREEN_W, 40, COLOR_HEADER);
-    useFont(gfx, FONT_BOLD12, COLOR_ACCENT);
-    gfx->drawString("CLINE", 12, 7);
-    useBody(gfx, COLOR_MUTED);
-    gfx->drawString("monitor", 72, 12);
+    drawHeaderTitle(gfx);
     drawCentered(gfx, line1, 130, COLOR_TEXT, FONT_BOLD12);
     drawCentered(gfx, line2, 170, COLOR_MUTED);
     if (spriteReady) {
