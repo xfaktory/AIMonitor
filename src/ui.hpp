@@ -8,9 +8,9 @@
 #define UI_MAX_RECENT 8
 #define UI_MAX_SUPERSEDED 8
 #define UI_MAX_GO_MODELS 6
-#define UI_PAGE_SIZE 3
-#define UI_SCREEN_W 480
-#define UI_SCREEN_H 320
+#define UI_PAGE_SIZE 4
+#define UI_SCREEN_W 320
+#define UI_SCREEN_H 480
 
 struct SessionInfo {
     String sessionId;

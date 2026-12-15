@@ -31,11 +31,15 @@ constexpr uint16_t COLOR_DONE_BORDER = rgb565(36, 130, 78);
 constexpr uint16_t COLOR_PLAN = rgb565(250, 204, 21);
 constexpr uint16_t COLOR_ACT = rgb565(56, 189, 248);
 
+// Вертикальная компоновка 320x480: шапка 40 px, блок счётчиков до 94 px,
+// 4 карточки по 80 px с зазором 6 px (94..432), футер в две строки (442..476).
 constexpr int CARD_X = 10;
 constexpr int CARD_W = UI_SCREEN_W - 20;
-constexpr int CARD_H = 62;
+constexpr int CARD_H = 80;
 constexpr int CARD_GAP = 6;
 constexpr int CARD_Y = 94;
+constexpr int FOOTER_Y = UI_SCREEN_H - 38;
+constexpr int FOOTER_LINE_H = 18;
 constexpr uint32_t LINK_TIMEOUT_MS = 10000;
 
 // U8g2 Unifont 16px: Latin + Cyrillic.
@@ -295,9 +299,9 @@ void drawWifiIndicator(lgfx::LovyanGFX* gfx, const WifiUiInfo& wifi) {
             break;
     }
 
-    constexpr int ICON_X = 442;
+    constexpr int ICON_X = UI_SCREEN_W - 38;
     constexpr int ICON_Y = 12;
-    constexpr int BARS_X = 414;
+    constexpr int BARS_X = ICON_X - 28;
     constexpr int BARS_BOTTOM = 32;
     if (wifi.state == WifiUiState::Connected) {
         for (int i = 0; i < 4; ++i) {
@@ -343,7 +347,7 @@ void drawServerIndicator(lgfx::LovyanGFX* gfx, const ServerUiInfo& server) {
             break;
     }
 
-    constexpr int X = 386;
+    constexpr int X = UI_SCREEN_W - 94;
     constexpr int Y = 12;
     constexpr int W = 20;
     constexpr int H = 16;
@@ -379,49 +383,66 @@ void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y) {
     gfx->drawRoundRect(CARD_X, y, CARD_W, CARD_H, 8, cardBorder);
     gfx->fillRoundRect(CARD_X + 2, y + 8, 5, CARD_H - 16, 2, accent);
 
-    useBody(gfx, COLOR_TEXT);
-    gfx->drawString(
-        clipText(gfx, session.title, CARD_W - 235).c_str(),
-        CARD_X + 16, y + 5
-    );
+    constexpr int LEFT = CARD_X + 16;
+    constexpr int RIGHT = CARD_X + CARD_W - 14;
+    constexpr int INNER_W = RIGHT - LEFT;
 
+    // Строка 1: заголовок и бейдж статуса справа.
     const String badge = statusBadge(session);
     useBody(gfx, accent);
     const int badgeW = gfx->textWidth(badge.c_str());
-    const int badgeX = CARD_X + CARD_W - 14 - badgeW;
-    gfx->drawString(badge.c_str(), badgeX, y + 5);
+    const int badgeX = RIGHT - badgeW;
+    gfx->drawString(badge.c_str(), badgeX, y + 4);
 
-    const char* mode = modeBadge(session);
-    if (mode[0] != '\0') {
-        useBody(gfx, modeColor(session));
-        const int modeW = gfx->textWidth(mode);
-        gfx->drawString(mode, badgeX - 10 - modeW, y + 5);
-    }
-
-    useBody(gfx, COLOR_MUTED);
+    useBody(gfx, COLOR_TEXT);
     gfx->drawString(
-        clipText(gfx, session.workspace, CARD_W - 210).c_str(),
-        CARD_X + 16, y + 24
+        clipText(gfx, session.title, badgeX - 6 - LEFT).c_str(),
+        LEFT, y + 4
     );
+
+    // Строка 2: рабочая папка слева, модель справа.
+    useBody(gfx, COLOR_MUTED);
     if (session.model.length() > 0) {
-        const String model = clipText(gfx, session.model, 170);
+        const String model = clipText(gfx, session.model, 124);
         const int modelW = gfx->textWidth(model.c_str());
+        gfx->drawString(model.c_str(), RIGHT - modelW, y + 22);
         gfx->drawString(
-            model.c_str(), CARD_X + CARD_W - 14 - modelW, y + 24
+            clipText(gfx, session.workspace, INNER_W - modelW - 10).c_str(),
+            LEFT, y + 22
+        );
+    } else {
+        gfx->drawString(
+            clipText(gfx, session.workspace, INNER_W).c_str(), LEFT, y + 22
         );
     }
 
+    // Строка 3: PID, режим PLAN/ACT и токены.
     char meta[64];
     snprintf(meta, sizeof(meta), "PID %ld", (long)session.pid);
     useBody(gfx, COLOR_MUTED);
-    gfx->drawString(meta, CARD_X + 16, y + 43);
+    gfx->drawString(meta, LEFT, y + 40);
+    const int pidW = gfx->textWidth(meta);
 
+    const String tokens = formatTokens(session.tokens);
+    const int tokensW = gfx->textWidth(tokens.c_str());
+    gfx->drawString(tokens.c_str(), RIGHT - tokensW, y + 40);
+
+    const char* mode = modeBadge(session);
+    if (mode[0] != '\0') {
+        const int modeW = gfx->textWidth(mode);
+        // Режим — после PID, но не поверх токенов.
+        if (LEFT + pidW + 10 + modeW <= RIGHT - tokensW - 8) {
+            useBody(gfx, modeColor(session));
+            gfx->drawString(mode, LEFT + pidW + 10, y + 40);
+        }
+    }
+
+    // Строка 4: время запроса или причина остановки.
     const String durationText = formatDuration(session.durationSec);
+    useBody(gfx, accent);
     if (session.active) {
-        useBody(gfx, accent);
-        gfx->drawString(durationText.c_str(), CARD_X + 100, y + 43);
+        gfx->drawString(durationText.c_str(), LEFT, y + 58);
     } else {
-        useBody(gfx, accent);
         String reason = session.reason.length() > 0
             ? session.reason
             : "остановлена";
@@ -432,15 +453,9 @@ void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y) {
             summary = durationText + " · " + reason;
         }
         gfx->drawString(
-            clipText(gfx, summary, 210).c_str(),
-            CARD_X + 100, y + 43
+            clipText(gfx, summary, INNER_W).c_str(), LEFT, y + 58
         );
     }
-
-    const String tokens = formatTokens(session.tokens);
-    const int tokensW = gfx->textWidth(tokens.c_str());
-    useBody(gfx, COLOR_MUTED);
-    gfx->drawString(tokens.c_str(), CARD_X + CARD_W - 14 - tokensW, y + 43);
 }
 
 }  // namespace
@@ -840,21 +855,21 @@ void drawFooter(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     const String ageText = snapshot.valid
         ? "обновлено " + formatAge(nowMs, snapshot.receivedAt)
         : "нет данных";
-    gfx->drawString(ageText.c_str(), 12, 300);
+    gfx->drawString(ageText.c_str(), 12, FOOTER_Y);
 
     useBody(gfx, COLOR_MUTED);
     const String screenText = "экран " + String(screen + 1) + "/2";
     const int screenW = gfx->textWidth(screenText.c_str());
-    gfx->drawString(screenText.c_str(), UI_SCREEN_W - 12 - screenW, 300);
+    gfx->drawString(screenText.c_str(), UI_SCREEN_W - 12 - screenW, FOOTER_Y);
     if (screen == 0 && pages > 1) {
-        gfx->drawString("тап", 196, 300);
+        gfx->drawString("тап", 12, FOOTER_Y + FOOTER_LINE_H);
         const String pageText = "стр. " + String(page + 1) + "/" +
                                 String(pages);
         const int pageW = gfx->textWidth(pageText.c_str());
-        gfx->drawString(pageText.c_str(), UI_SCREEN_W - 12 - screenW - 10 - pageW,
-                        300);
+        gfx->drawString(pageText.c_str(), UI_SCREEN_W - 12 - pageW,
+                        FOOTER_Y + FOOTER_LINE_H);
     } else {
-        gfx->drawString("свайп", 200, 300);
+        gfx->drawString("свайп", 12, FOOTER_Y + FOOTER_LINE_H);
     }
 }
 
@@ -889,14 +904,15 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                   uint32_t nowMs) {
     const GoStatsInfo& go = snapshot.go;
     if (!go.available) {
-        drawCentered(gfx, "OPENCODE GO", 84, COLOR_ACCENT, FONT_BOLD12);
-        drawCentered(gfx, "Нет данных статистики", 130, COLOR_TEXT, FONT_BOLD12);
+        drawCentered(gfx, "OPENCODE GO", 170, COLOR_ACCENT, FONT_BOLD12);
+        drawCentered(gfx, "Нет данных статистики", 210, COLOR_TEXT, FONT_BOLD12);
         String message = go.error;
         if (message.isEmpty()) {
             message = "Укажите API key в настройках ПК";
         }
-        drawCentered(gfx, clipText(gfx, message, 440), 166, COLOR_MUTED);
-        drawCentered(gfx, "свайп вправо — сессии", 206, COLOR_ACCENT);
+        drawCentered(gfx, clipText(gfx, message, UI_SCREEN_W - 24), 246,
+                     COLOR_MUTED);
+        drawCentered(gfx, "свайп вправо — сессии", 286, COLOR_ACCENT);
         return;
     }
 
@@ -919,7 +935,6 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     if (go.cancelAtPeriodEnd) {
         subscription += " · отмена";
     }
-    gfx->drawString(clipText(gfx, subscription, 250).c_str(), 12, 72);
     if (go.hasForecast) {
         char forecastBuf[40];
         snprintf(forecastBuf, sizeof(forecastBuf), "прогноз %.1f%%",
@@ -927,21 +942,29 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
         useBody(gfx, go.forecastPercent >= 100.0f ? COLOR_ERROR : COLOR_ACCENT);
         const int forecastW = gfx->textWidth(forecastBuf);
         gfx->drawString(forecastBuf, UI_SCREEN_W - 12 - forecastW, 72);
+        useBody(gfx, COLOR_MUTED);
+        gfx->drawString(
+            clipText(gfx, subscription, UI_SCREEN_W - 24 - forecastW - 8).c_str(),
+            12, 72
+        );
+    } else {
+        gfx->drawString(
+            clipText(gfx, subscription, UI_SCREEN_W - 24).c_str(), 12, 72
+        );
     }
 
     // Section headers ---------------------------------------------------
     useBody(gfx, COLOR_MUTED);
     gfx->drawString("ЛИМИТЫ", 12, 94);
-    gfx->drawString("МОДЕЛИ", 202, 94);
 
-    // Left: limits cards ------------------------------------------------
+    // Limits cards (на всю ширину экрана, вертикально) ------------------
     const char* meterLabels[3] = {"5 часов", "Неделя", "Месяц"};
     for (uint8_t i = 0; i < 3; ++i) {
         const GoMeterInfo& meter = go.meters[i];
         const int x = 10;
-        const int w = 184;
-        const int y = 112 + (int)i * 62;
-        const int h = 56;
+        const int w = UI_SCREEN_W - 20;
+        const int y = 112 + (int)i * 58;
+        const int h = 54;
         const uint16_t color = goMeterColor(meter);
         gfx->fillRoundRect(x, y, w, h, 8, COLOR_CARD);
         gfx->drawRoundRect(x, y, w, h, 8, COLOR_BORDER);
@@ -954,10 +977,10 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
             : String("—");
         useFont(gfx, FONT_BOLD12, color);
         const int pctW = gfx->textWidth(percentText.c_str());
-        gfx->drawString(percentText.c_str(), x + w - 10 - pctW, y + 3);
+        gfx->drawString(percentText.c_str(), x + w - 10 - pctW, y + 4);
 
         const int barX = x + 14;
-        const int barY = y + 27;
+        const int barY = y + 26;
         const int barW = w - 24;
         gfx->fillRect(barX, barY, barW, 5, COLOR_DETAILS);
         if (meter.present && meter.percent > 0) {
@@ -975,36 +998,39 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
             ? (String("сброс ") +
                (meter.resetsLabel.isEmpty() ? String("—") : meter.resetsLabel))
             : String("нет данных");
-        gfx->drawString(clipText(gfx, reset, w - 26).c_str(), barX, y + 35);
+        gfx->drawString(clipText(gfx, reset, w - 26).c_str(), barX, y + 34);
     }
 
-    // Right: models table ----------------------------------------------
-    const int nameX = 202;
-    const int reqRight = 354;
-    const int costRight = 416;
-    const int shareRight = 470;
+    // Models table (под лимитами) ---------------------------------------
     useBody(gfx, COLOR_MUTED);
-    gfx->drawString("модель", nameX, 112);
+    gfx->drawString("МОДЕЛИ", 12, 290);
+
+    const int nameX = 12;
+    const int reqRight = 196;
+    const int costRight = 250;
+    const int shareRight = UI_SCREEN_W - 12;
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString("модель", nameX, 308);
     const String reqHead = "запр.";
     gfx->drawString(reqHead.c_str(),
-                    reqRight - gfx->textWidth(reqHead.c_str()), 112);
+                    reqRight - gfx->textWidth(reqHead.c_str()), 308);
     const String costHead = "$";
     gfx->drawString(costHead.c_str(),
-                    costRight - gfx->textWidth(costHead.c_str()), 112);
+                    costRight - gfx->textWidth(costHead.c_str()), 308);
     const String shareHead = "доля";
     gfx->drawString(shareHead.c_str(),
-                    shareRight - gfx->textWidth(shareHead.c_str()), 112);
+                    shareRight - gfx->textWidth(shareHead.c_str()), 308);
 
     if (go.modelCount == 0) {
         useBody(gfx, COLOR_MUTED);
-        gfx->drawString("нет данных", nameX, 138);
+        gfx->drawString("нет данных", nameX, 330);
         return;
     }
     for (uint8_t i = 0; i < go.modelCount; ++i) {
         const GoModelInfo& model = go.models[i];
-        const int y = 134 + (int)i * 23;
+        const int y = 328 + (int)i * 18;
         useBody(gfx, COLOR_TEXT);
-        gfx->drawString(clipText(gfx, model.name, 108).c_str(), nameX, y);
+        gfx->drawString(clipText(gfx, model.name, 130).c_str(), nameX, y);
         useBody(gfx, COLOR_MUTED);
         const String requests = String((unsigned long)model.requests);
         gfx->drawString(requests.c_str(),
@@ -1050,7 +1076,7 @@ void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
             liveText += " · завершено " + String(snapshot.completedCount);
         }
         useBody(gfx, COLOR_MUTED);
-        gfx->drawString(clipText(gfx, liveText, 400).c_str(), 60, 68);
+        gfx->drawString(clipText(gfx, liveText, UI_SCREEN_W - 72).c_str(), 60, 68);
 
         // Cards --------------------------------------------------------
         if (snapshot.sessionCount == 0) {
@@ -1063,9 +1089,9 @@ void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                 title = "Данные устарели";
                 subtitle = "Список очищен: нет обновлений от Cline";
             }
-            drawCentered(gfx, title, 150, COLOR_TEXT, FONT_BOLD12);
-            drawCentered(gfx, subtitle, 182, COLOR_MUTED);
-            drawCentered(gfx, "Cline Monitor по Wi-Fi", 204, COLOR_ACCENT);
+            drawCentered(gfx, title, 190, COLOR_TEXT, FONT_BOLD12);
+            drawCentered(gfx, subtitle, 226, COLOR_MUTED);
+            drawCentered(gfx, "Cline Monitor по Wi-Fi", 250, COLOR_ACCENT);
         } else {
             const uint8_t first = page * UI_PAGE_SIZE;
             for (uint8_t slot = 0; slot < UI_PAGE_SIZE; ++slot) {
@@ -1164,8 +1190,8 @@ void uiSplash(LGFX_SC01Plus& tft, const char* line1, const char* line2) {
     gfx->fillScreen(COLOR_BG);
     gfx->fillRect(0, 0, UI_SCREEN_W, 40, COLOR_HEADER);
     drawHeaderTitle(gfx);
-    drawCentered(gfx, line1, 130, COLOR_TEXT, FONT_BOLD12);
-    drawCentered(gfx, line2, 170, COLOR_MUTED);
+    drawCentered(gfx, line1, 200, COLOR_TEXT, FONT_BOLD12);
+    drawCentered(gfx, line2, 240, COLOR_MUTED);
     if (spriteReady) {
         drawSprite->pushSprite(&tft, 0, 0);
         swapCanvases();

@@ -7,10 +7,11 @@
 //   FT5x06 touch (I2C), backlight on GPIO45, native USB (D+/D- = 20/19).
 //
 // Configuration follows the PanelLan SC01_PLUS board definition.
-// If the image is rotated, change SCREEN_ROTATION (0..3).
+// The device is mounted vertically (rotated 90 degrees): rotation 0 gives
+// 320x480 portrait. If the image is upside down, use 2 instead.
 
 #ifndef SCREEN_ROTATION
-#define SCREEN_ROTATION 1
+#define SCREEN_ROTATION 0
 #endif
 
 // Если снимок не обновлялся дольше этого времени — очищаем список.
