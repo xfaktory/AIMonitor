@@ -7,6 +7,7 @@
 #define UI_MAX_INCOMING 12
 #define UI_MAX_RECENT 8
 #define UI_MAX_SUPERSEDED 8
+#define UI_MAX_GO_MODELS 6
 #define UI_PAGE_SIZE 3
 #define UI_SCREEN_W 480
 #define UI_SCREEN_H 320
@@ -28,6 +29,38 @@ struct SessionInfo {
     uint32_t tokens = 0;
 };
 
+struct GoMeterInfo {
+    bool present = false;
+    uint8_t percent = 0;
+    String status;
+    String resetsLabel;
+    uint32_t resetsInSec = 0;
+    float usedUsd = 0.0f;
+    float limitUsd = 0.0f;
+};
+
+struct GoModelInfo {
+    String id;
+    String name;
+    uint32_t requests = 0;
+    float costUsd = 0.0f;
+    float sharePercent = 0.0f;
+};
+
+// Статистика OpenCode Go из поля "go" TCP-снимка.
+struct GoStatsInfo {
+    bool available = false;
+    String plan;
+    String subscriptionLabel;
+    bool cancelAtPeriodEnd = false;
+    bool hasForecast = false;
+    float forecastPercent = 0.0f;
+    String error;
+    GoMeterInfo meters[3];  // 0: 5 часов, 1: неделя, 2: месяц
+    uint8_t modelCount = 0;
+    GoModelInfo models[UI_MAX_GO_MODELS];
+};
+
 // То, что приходит в одном JSON-снимке.
 struct IncomingSnapshot {
     uint32_t count = 0;
@@ -40,6 +73,8 @@ struct IncomingSnapshot {
     // ID сессий, замещённых Reset Chat: их нужно убрать с экрана.
     uint8_t supersededCount = 0;
     String superseded[UI_MAX_SUPERSEDED];
+    bool hasGo = false;
+    GoStatsInfo go;
 };
 
 // Состояние устройства: активные + удержанные завершённые.
@@ -54,6 +89,7 @@ struct MonitorSnapshot {
     uint32_t receivedAt = 0;
     uint8_t sessionCount = 0;
     SessionInfo sessions[UI_MAX_SESSIONS];
+    GoStatsInfo go;
 };
 
 // Состояние Wi-Fi для индикатора в заголовке экрана.
@@ -95,9 +131,10 @@ uint8_t uiPageCount(const MonitorSnapshot& snapshot);
 bool uiCanvasActive();
 
 // Рисует экран в полноэкранный sprite (PSRAM) либо напрямую.
+// screen: 0 — карточки сессий, 1 — статистика OpenCode Go.
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
             uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
-            uint32_t nowMs);
+            uint32_t nowMs, uint8_t screen = 0);
 
 // Экран загрузки/ожидания данных.
 void uiSplash(LGFX_SC01Plus& tft, const char* line1, const char* line2);

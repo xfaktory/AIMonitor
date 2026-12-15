@@ -14,6 +14,7 @@ constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 constexpr uint16_t COLOR_BG = rgb565(9, 14, 26);
 constexpr uint16_t COLOR_HEADER = rgb565(17, 27, 48);
 constexpr uint16_t COLOR_CARD = rgb565(24, 37, 62);
+constexpr uint16_t COLOR_DETAILS = rgb565(12, 20, 35);
 constexpr uint16_t COLOR_BORDER = rgb565(48, 66, 98);
 constexpr uint16_t COLOR_TEXT = rgb565(240, 245, 252);
 constexpr uint16_t COLOR_MUTED = rgb565(154, 170, 194);
@@ -448,6 +449,68 @@ uint8_t readSessions(JsonArray array, SessionInfo* destination,
     return count;
 }
 
+void readGoMeter(JsonObject meters, const char* key, GoMeterInfo& meter) {
+    meter = GoMeterInfo();
+    if (meters.isNull()) {
+        return;
+    }
+    JsonObject item = meters[key].as<JsonObject>();
+    if (item.isNull()) {
+        return;
+    }
+    meter.present = true;
+    meter.percent = item["percent"] | 0;
+    if (meter.percent > 100) {
+        meter.percent = 100;
+    }
+    meter.status = item["status"] | "";
+    meter.resetsLabel = item["resets_label"] | "";
+    meter.resetsInSec = item["resets_in_seconds"] | (uint32_t)0;
+    meter.usedUsd = item["used_usd"] | 0.0f;
+    meter.limitUsd = item["limit_usd"] | 0.0f;
+}
+
+void readGo(JsonObject source, GoStatsInfo& out) {
+    out = GoStatsInfo();
+    out.available = source["available"] | false;
+    out.plan = source["plan"] | "";
+    out.subscriptionLabel = source["subscription_ends_label"] | "";
+    out.cancelAtPeriodEnd = source["cancel_at_period_end"] | false;
+    out.error = source["error"] | "";
+    JsonVariant forecast = source["forecast_percent"];
+    if (!forecast.isNull()) {
+        out.hasForecast = true;
+        out.forecastPercent = forecast.as<float>();
+    }
+    JsonObject meters = source["meters"].as<JsonObject>();
+    if (!meters.isNull()) {
+        readGoMeter(meters, "five_hour", out.meters[0]);
+        readGoMeter(meters, "week", out.meters[1]);
+        readGoMeter(meters, "month", out.meters[2]);
+    }
+    JsonArray models = source["models"].as<JsonArray>();
+    if (!models.isNull()) {
+        for (JsonObject item : models) {
+            if (out.modelCount >= UI_MAX_GO_MODELS) {
+                break;
+            }
+            GoModelInfo& model = out.models[out.modelCount];
+            model = GoModelInfo();
+            model.id = item["id"] | "";
+            model.name = item["name"] | "";
+            if (model.name.isEmpty()) {
+                model.name = model.id;
+            }
+            model.requests = item["requests"] | (uint32_t)0;
+            model.costUsd = item["cost_usd"] | 0.0f;
+            model.sharePercent = item["share_percent"] | 0.0f;
+            if (model.name.length() > 0) {
+                ++out.modelCount;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool parseSnapshot(const String& line, IncomingSnapshot& out) {
@@ -476,6 +539,13 @@ bool parseSnapshot(const String& line, IncomingSnapshot& out) {
         if (id[0] != 0) {
             out.superseded[out.supersededCount++] = id;
         }
+    }
+    out.hasGo = false;
+    out.go = GoStatsInfo();
+    JsonObject go = doc["go"].as<JsonObject>();
+    if (!go.isNull()) {
+        readGo(go, out.go);
+        out.hasGo = true;
     }
     return true;
 }
@@ -678,6 +748,9 @@ void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
     state.count = incoming.count;
     state.liveCount = incoming.liveCount;
     state.port = incoming.port;
+    if (incoming.hasGo) {
+        state.go = incoming.go;
+    }
     state.receivedAt = nowMs;
     state.valid = true;
     state.timedOut = false;
@@ -703,70 +776,18 @@ void drawHeaderTitle(lgfx::LovyanGFX* gfx) {
     gfx->drawString("monitor", 12 + clineWidth + 4, 12);
 }
 
-void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
-            uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
-            uint32_t nowMs) {
-    const bool spriteReady = ensureCanvas();
-    lgfx::LovyanGFX* gfx = spriteReady
-        ? static_cast<lgfx::LovyanGFX*>(&canvas)
-        : static_cast<lgfx::LovyanGFX*>(&tft);
-    gfx->fillScreen(COLOR_BG);
+namespace {
 
-    // Header -----------------------------------------------------------
+void drawTopBar(lgfx::LovyanGFX* gfx, const WifiUiInfo& wifi,
+                const ServerUiInfo& server) {
     gfx->fillRect(0, 0, UI_SCREEN_W, 40, COLOR_HEADER);
     drawHeaderTitle(gfx);
-
-    // Server connection + Wi-Fi indicators in the top-right corner ------
     drawServerIndicator(gfx, server);
     drawWifiIndicator(gfx, wifi);
+}
 
-    // Counts -----------------------------------------------------------
-    char countText[16];
-    snprintf(countText, sizeof(countText), "%lu",
-             (unsigned long)snapshot.count);
-    useFont(gfx, FONT_BOLD18, COLOR_TEXT);
-    gfx->drawString(countText, 14, 44);
-    useBody(gfx, COLOR_TEXT);
-    gfx->drawString("активных", 60, 50);
-
-    String liveText = "живых " + String(snapshot.liveCount);
-    if (snapshot.completedCount > 0) {
-        liveText += " · завершено " + String(snapshot.completedCount);
-    }
-    useBody(gfx, COLOR_MUTED);
-    gfx->drawString(clipText(gfx, liveText, 400).c_str(), 60, 68);
-
-    // Cards ------------------------------------------------------------
-    const uint8_t pages = uiPageCount(snapshot);
-    if (page >= pages) {
-        page = 0;
-    }
-    if (snapshot.sessionCount == 0) {
-        const char* title = "Ожидание данных";
-        const char* subtitle = "Подключение к серверу Cline Monitor";
-        if (snapshot.valid) {
-            title = "Нет активных сессий";
-            subtitle = "Cline не сообщает о запущенных задачах";
-        } else if (snapshot.timedOut) {
-            title = "Данные устарели";
-            subtitle = "Список очищен: нет обновлений от Cline";
-        }
-        drawCentered(gfx, title, 150, COLOR_TEXT, FONT_BOLD12);
-        drawCentered(gfx, subtitle, 182, COLOR_MUTED);
-        drawCentered(gfx, "Cline Monitor по Wi-Fi", 204, COLOR_ACCENT);
-    } else {
-        const uint8_t first = page * UI_PAGE_SIZE;
-        for (uint8_t slot = 0; slot < UI_PAGE_SIZE; ++slot) {
-            const uint8_t index = first + slot;
-            if (index >= snapshot.sessionCount) {
-                break;
-            }
-            drawCard(gfx, snapshot.sessions[index],
-                     CARD_Y + slot * (CARD_H + CARD_GAP));
-        }
-    }
-
-    // Footer -----------------------------------------------------------
+void drawFooter(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
+                uint8_t page, uint8_t pages, uint8_t screen, uint32_t nowMs) {
     const bool fresh = snapshot.valid &&
         (nowMs - snapshot.receivedAt < LINK_TIMEOUT_MS);
     const bool stale = snapshot.valid && !fresh;
@@ -776,14 +797,248 @@ void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
         : "нет данных";
     gfx->drawString(ageText.c_str(), 12, 300);
 
-    if (pages > 1) {
-        useBody(gfx, COLOR_MUTED);
-        gfx->drawString("тап", 208, 300);
+    useBody(gfx, COLOR_MUTED);
+    const String screenText = "экран " + String(screen + 1) + "/2";
+    const int screenW = gfx->textWidth(screenText.c_str());
+    gfx->drawString(screenText.c_str(), UI_SCREEN_W - 12 - screenW, 300);
+    if (screen == 0 && pages > 1) {
+        gfx->drawString("тап", 196, 300);
         const String pageText = "стр. " + String(page + 1) + "/" +
                                 String(pages);
         const int pageW = gfx->textWidth(pageText.c_str());
-        gfx->drawString(pageText.c_str(), UI_SCREEN_W - 12 - pageW, 300);
+        gfx->drawString(pageText.c_str(), UI_SCREEN_W - 12 - screenW - 10 - pageW,
+                        300);
+    } else {
+        gfx->drawString("свайп", 200, 300);
     }
+}
+
+String formatUsd(float value) {
+    char buf[20];
+    if (value >= 1000.0f) {
+        snprintf(buf, sizeof(buf), "$%.0f", value);
+    } else if (value >= 1.0f) {
+        snprintf(buf, sizeof(buf), "$%.2f", value);
+    } else if (value >= 0.001f) {
+        snprintf(buf, sizeof(buf), "$%.3f", value);
+    } else {
+        snprintf(buf, sizeof(buf), "$0");
+    }
+    return String(buf);
+}
+
+uint16_t goMeterColor(const GoMeterInfo& meter) {
+    if (!meter.present) {
+        return COLOR_MUTED;
+    }
+    if (meter.status == "rate-limited" || meter.percent >= 100) {
+        return COLOR_ERROR;
+    }
+    if (meter.percent >= 80) {
+        return COLOR_STALE;
+    }
+    return COLOR_DONE;
+}
+
+void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
+                  uint32_t nowMs) {
+    const GoStatsInfo& go = snapshot.go;
+    if (!go.available) {
+        drawCentered(gfx, "OPENCODE GO", 84, COLOR_ACCENT, FONT_BOLD12);
+        drawCentered(gfx, "Нет данных статистики", 130, COLOR_TEXT, FONT_BOLD12);
+        String message = go.error;
+        if (message.isEmpty()) {
+            message = "Укажите API key в настройках ПК";
+        }
+        drawCentered(gfx, clipText(gfx, message, 440), 166, COLOR_MUTED);
+        drawCentered(gfx, "свайп вправо — сессии", 206, COLOR_ACCENT);
+        return;
+    }
+
+    // Title + plan ------------------------------------------------------
+    useFont(gfx, FONT_BOLD12, COLOR_ACCENT);
+    gfx->drawString("OPENCODE GO", 12, 46);
+    String plan = go.plan;
+    if (plan.isEmpty()) {
+        plan = "Go";
+    }
+    useBody(gfx, COLOR_TEXT);
+    const int planW = gfx->textWidth(plan.c_str());
+    gfx->drawString(plan.c_str(), UI_SCREEN_W - 12 - planW, 48);
+
+    // Subscription and forecast ----------------------------------------
+    useBody(gfx, COLOR_MUTED);
+    String subscription = go.subscriptionLabel.isEmpty()
+        ? String("подписка —")
+        : (String("до ") + go.subscriptionLabel);
+    if (go.cancelAtPeriodEnd) {
+        subscription += " · отмена";
+    }
+    gfx->drawString(clipText(gfx, subscription, 250).c_str(), 12, 72);
+    if (go.hasForecast) {
+        char forecastBuf[40];
+        snprintf(forecastBuf, sizeof(forecastBuf), "прогноз %.1f%%",
+                 go.forecastPercent);
+        useBody(gfx, go.forecastPercent >= 100.0f ? COLOR_ERROR : COLOR_ACCENT);
+        const int forecastW = gfx->textWidth(forecastBuf);
+        gfx->drawString(forecastBuf, UI_SCREEN_W - 12 - forecastW, 72);
+    }
+
+    // Section headers ---------------------------------------------------
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString("ЛИМИТЫ", 12, 94);
+    gfx->drawString("МОДЕЛИ", 202, 94);
+
+    // Left: limits cards ------------------------------------------------
+    const char* meterLabels[3] = {"5 часов", "Неделя", "Месяц"};
+    for (uint8_t i = 0; i < 3; ++i) {
+        const GoMeterInfo& meter = go.meters[i];
+        const int x = 10;
+        const int w = 184;
+        const int y = 112 + (int)i * 62;
+        const int h = 56;
+        const uint16_t color = goMeterColor(meter);
+        gfx->fillRoundRect(x, y, w, h, 8, COLOR_CARD);
+        gfx->drawRoundRect(x, y, w, h, 8, COLOR_BORDER);
+        gfx->fillRoundRect(x + 2, y + 8, 4, h - 16, 2, color);
+
+        useBody(gfx, COLOR_TEXT);
+        gfx->drawString(meterLabels[i], x + 14, y + 5);
+        const String percentText = meter.present
+            ? (String((unsigned)meter.percent) + "%")
+            : String("—");
+        useFont(gfx, FONT_BOLD12, color);
+        const int pctW = gfx->textWidth(percentText.c_str());
+        gfx->drawString(percentText.c_str(), x + w - 10 - pctW, y + 3);
+
+        const int barX = x + 14;
+        const int barY = y + 27;
+        const int barW = w - 24;
+        gfx->fillRect(barX, barY, barW, 5, COLOR_DETAILS);
+        if (meter.present && meter.percent > 0) {
+            int fill = (barW * (int)meter.percent) / 100;
+            if (fill < 2) {
+                fill = 2;
+            }
+            if (fill > barW) {
+                fill = barW;
+            }
+            gfx->fillRect(barX, barY, fill, 5, color);
+        }
+        useBody(gfx, COLOR_MUTED);
+        const String reset = meter.present
+            ? (String("сброс ") +
+               (meter.resetsLabel.isEmpty() ? String("—") : meter.resetsLabel))
+            : String("нет данных");
+        gfx->drawString(clipText(gfx, reset, w - 26).c_str(), barX, y + 35);
+    }
+
+    // Right: models table ----------------------------------------------
+    const int nameX = 202;
+    const int reqRight = 354;
+    const int costRight = 416;
+    const int shareRight = 470;
+    useBody(gfx, COLOR_MUTED);
+    gfx->drawString("модель", nameX, 112);
+    const String reqHead = "запр.";
+    gfx->drawString(reqHead.c_str(),
+                    reqRight - gfx->textWidth(reqHead.c_str()), 112);
+    const String costHead = "$";
+    gfx->drawString(costHead.c_str(),
+                    costRight - gfx->textWidth(costHead.c_str()), 112);
+    const String shareHead = "доля";
+    gfx->drawString(shareHead.c_str(),
+                    shareRight - gfx->textWidth(shareHead.c_str()), 112);
+
+    if (go.modelCount == 0) {
+        useBody(gfx, COLOR_MUTED);
+        gfx->drawString("нет данных", nameX, 138);
+        return;
+    }
+    for (uint8_t i = 0; i < go.modelCount; ++i) {
+        const GoModelInfo& model = go.models[i];
+        const int y = 134 + (int)i * 23;
+        useBody(gfx, COLOR_TEXT);
+        gfx->drawString(clipText(gfx, model.name, 108).c_str(), nameX, y);
+        useBody(gfx, COLOR_MUTED);
+        const String requests = String((unsigned long)model.requests);
+        gfx->drawString(requests.c_str(),
+                        reqRight - gfx->textWidth(requests.c_str()), y);
+        const String cost = formatUsd(model.costUsd);
+        gfx->drawString(cost.c_str(),
+                        costRight - gfx->textWidth(cost.c_str()), y);
+        char shareBuf[16];
+        snprintf(shareBuf, sizeof(shareBuf), "%.1f%%", model.sharePercent);
+        useBody(gfx, COLOR_ACCENT);
+        gfx->drawString(shareBuf, shareRight - gfx->textWidth(shareBuf), y);
+    }
+    (void)nowMs;
+}
+
+}  // namespace
+
+void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
+            uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
+            uint32_t nowMs, uint8_t screen) {
+    const bool spriteReady = ensureCanvas();
+    lgfx::LovyanGFX* gfx = spriteReady
+        ? static_cast<lgfx::LovyanGFX*>(&canvas)
+        : static_cast<lgfx::LovyanGFX*>(&tft);
+    gfx->fillScreen(COLOR_BG);
+
+    drawTopBar(gfx, wifi, server);
+
+    const uint8_t pages = uiPageCount(snapshot);
+    if (page >= pages) {
+        page = 0;
+    }
+    if (screen == 1) {
+        drawGoScreen(gfx, snapshot, nowMs);
+    } else {
+        // Counts -------------------------------------------------------
+        char countText[16];
+        snprintf(countText, sizeof(countText), "%lu",
+                 (unsigned long)snapshot.count);
+        useFont(gfx, FONT_BOLD18, COLOR_TEXT);
+        gfx->drawString(countText, 14, 44);
+        useBody(gfx, COLOR_TEXT);
+        gfx->drawString("активных", 60, 50);
+
+        String liveText = "живых " + String(snapshot.liveCount);
+        if (snapshot.completedCount > 0) {
+            liveText += " · завершено " + String(snapshot.completedCount);
+        }
+        useBody(gfx, COLOR_MUTED);
+        gfx->drawString(clipText(gfx, liveText, 400).c_str(), 60, 68);
+
+        // Cards --------------------------------------------------------
+        if (snapshot.sessionCount == 0) {
+            const char* title = "Ожидание данных";
+            const char* subtitle = "Подключение к серверу Cline Monitor";
+            if (snapshot.valid) {
+                title = "Нет активных сессий";
+                subtitle = "Cline не сообщает о запущенных задачах";
+            } else if (snapshot.timedOut) {
+                title = "Данные устарели";
+                subtitle = "Список очищен: нет обновлений от Cline";
+            }
+            drawCentered(gfx, title, 150, COLOR_TEXT, FONT_BOLD12);
+            drawCentered(gfx, subtitle, 182, COLOR_MUTED);
+            drawCentered(gfx, "Cline Monitor по Wi-Fi", 204, COLOR_ACCENT);
+        } else {
+            const uint8_t first = page * UI_PAGE_SIZE;
+            for (uint8_t slot = 0; slot < UI_PAGE_SIZE; ++slot) {
+                const uint8_t index = first + slot;
+                if (index >= snapshot.sessionCount) {
+                    break;
+                }
+                drawCard(gfx, snapshot.sessions[index],
+                         CARD_Y + slot * (CARD_H + CARD_GAP));
+            }
+        }
+    }
+
+    drawFooter(gfx, snapshot, page, pages, screen, nowMs);
 
     if (spriteReady) {
         canvas.pushSprite(&tft, 0, 0);

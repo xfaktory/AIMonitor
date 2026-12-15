@@ -30,6 +30,7 @@ constexpr uint32_t ALIVE_INTERVAL_MS = 10000;
 constexpr uint32_t REDRAW_MS = 1000;
 constexpr uint32_t AUTO_PAGE_MS = 5000;
 constexpr uint32_t TOUCH_DEBOUNCE_MS = 350;
+constexpr uint16_t SWIPE_MIN_PX = 60;
 constexpr uint32_t WIFI_POLL_MS = 2000;
 constexpr uint32_t WIFI_RETRY_MS = 30000;
 constexpr uint32_t SERVER_RETRY_MS = 30000;
@@ -64,10 +65,18 @@ bool wifiHardwareReady = false;
 uint32_t lastWifiRetryAt = 0;
 
 uint8_t page = 0;
+uint8_t screen = 0;  // 0 — сессии, 1 — статистика OpenCode Go
 uint32_t lastAliveAt = 0;
 uint32_t lastDrawAt = 0;
 uint32_t lastPageSwitchAt = 0;
 uint32_t lastTouchAt = 0;
+bool touchActive = false;
+bool touchHandled = false;
+uint16_t touchStartX = 0;
+uint16_t touchStartY = 0;
+uint16_t touchLastX = 0;
+uint16_t touchLastY = 0;
+uint32_t touchStartAt = 0;
 bool dirty = true;
 
 bool takeNet(uint32_t waitMs = 200) {
@@ -796,18 +805,54 @@ void loop() {
 
     uint16_t touchX = 0;
     uint16_t touchY = 0;
-    if (tft.getTouch(&touchX, &touchY) &&
-        (uint32_t)(now - lastTouchAt) >= TOUCH_DEBOUNCE_MS) {
-        lastTouchAt = now;
-        const uint8_t pages = uiPageCount(snapshot);
-        if (pages > 1) {
-            page = (uint8_t)((page + 1) % pages);
-            lastPageSwitchAt = now;
-            dirty = true;
+    const bool touching = tft.getTouch(&touchX, &touchY);
+    if (touching) {
+        if (!touchActive) {
+            touchActive = true;
+            touchHandled = false;
+            touchStartX = touchX;
+            touchStartY = touchY;
+            touchLastX = touchX;
+            touchLastY = touchY;
+            touchStartAt = now;
         }
+        touchLastX = touchX;
+        touchLastY = touchY;
+        if (!touchHandled && (uint32_t)(now - touchStartAt) >= 30) {
+            const int deltaX = (int)touchX - (int)touchStartX;
+            const int deltaY = (int)touchY - (int)touchStartY;
+            const int absX = deltaX < 0 ? -deltaX : deltaX;
+            const int absY = deltaY < 0 ? -deltaY : deltaY;
+            if (absX >= SWIPE_MIN_PX && absX > absY + 10) {
+                touchHandled = true;
+                // Два экрана: свайп в любую сторону переключает 1 <-> 2.
+                screen = (uint8_t)((screen + 1) % 2);
+                lastPageSwitchAt = now;
+                dirty = true;
+                Serial.printf("SCREEN %u\n", (unsigned)(screen + 1));
+            }
+        }
+    } else if (touchActive) {
+        touchActive = false;
+        if (!touchHandled) {
+            const uint32_t duration = now - touchStartAt;
+            const int deltaX = (int)touchLastX - (int)touchStartX;
+            const int absX = deltaX < 0 ? -deltaX : deltaX;
+            if (duration <= 700 && absX < SWIPE_MIN_PX && screen == 0 &&
+                (uint32_t)(now - lastTouchAt) >= TOUCH_DEBOUNCE_MS) {
+                lastTouchAt = now;
+                const uint8_t pages = uiPageCount(snapshot);
+                if (pages > 1) {
+                    page = (uint8_t)((page + 1) % pages);
+                    lastPageSwitchAt = now;
+                    dirty = true;
+                }
+            }
+        }
+        touchHandled = false;
     }
 
-    if ((uint32_t)(now - lastPageSwitchAt) >= AUTO_PAGE_MS) {
+    if (screen == 0 && (uint32_t)(now - lastPageSwitchAt) >= AUTO_PAGE_MS) {
         const uint8_t pages = uiPageCount(snapshot);
         if (pages > 1) {
             page = (uint8_t)((page + 1) % pages);
@@ -817,7 +862,8 @@ void loop() {
     }
 
     if (dirty || (uint32_t)(now - lastDrawAt) >= REDRAW_MS) {
-        uiDraw(tft, snapshot, page, currentWifiUiInfo(), currentServerUiInfo(), now);
+        uiDraw(tft, snapshot, page, currentWifiUiInfo(), currentServerUiInfo(),
+               now, screen);
         lastDrawAt = now;
         dirty = false;
     }
