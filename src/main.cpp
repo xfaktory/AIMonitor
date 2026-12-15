@@ -760,8 +760,8 @@ void setup() {
         (unsigned)ESP.getPsramSize(), wifiConfigured ? 1 : 0, wifiStateText()
     );
     Serial.printf(
-        "LCD %dx%d sprite=%d ready\n", tft.width(), tft.height(),
-        uiCanvasActive() ? 1 : 0
+        "LCD %dx%d sprite=%d slide=%d ready\n", tft.width(), tft.height(),
+        uiCanvasActive() ? 1 : 0, uiSlideAvailable() ? 1 : 0
     );
 }
 
@@ -803,6 +803,17 @@ void loop() {
         Serial.println("CLEAR timeout");
     }
 
+    // Плавный переход между экранами: пока идёт анимация, обычная перерисовка
+    // не запускается, а новые свайпы игнорируются.
+    if (uiSlideActive()) {
+        if (!uiSlideStep(tft, now)) {
+            // Анимация завершена — обновим кадр свежим снимком.
+            lastDrawAt = now;
+            dirty = true;
+        }
+        now = millis();
+    }
+
     uint16_t touchX = 0;
     uint16_t touchY = 0;
     const bool touching = tft.getTouch(&touchX, &touchY);
@@ -825,11 +836,23 @@ void loop() {
             const int absY = deltaY < 0 ? -deltaY : deltaY;
             if (absX >= SWIPE_MIN_PX && absX > absY + 10) {
                 touchHandled = true;
-                // Два экрана: свайп в любую сторону переключает 1 <-> 2.
-                screen = (uint8_t)((screen + 1) % 2);
-                lastPageSwitchAt = now;
-                dirty = true;
-                Serial.printf("SCREEN %u\n", (unsigned)(screen + 1));
+                if (!uiSlideActive()) {
+                    // Два экрана: свайп в любую сторону переключает 1 <-> 2,
+                    // направление плавного перехода следует за пальцем.
+                    const uint8_t next = (uint8_t)((screen + 1) % 2);
+                    const int8_t dir = deltaX < 0 ? 1 : -1;
+                    const bool animated = uiSlideStart(
+                        snapshot, page, currentWifiUiInfo(),
+                        currentServerUiInfo(), now, next, dir
+                    );
+                    screen = next;
+                    lastPageSwitchAt = now;
+                    if (!animated) {
+                        // Нет второго буфера — переключаем экран мгновенно.
+                        dirty = true;
+                    }
+                    Serial.printf("SCREEN %u\n", (unsigned)(screen + 1));
+                }
             }
         }
     } else if (touchActive) {
@@ -852,7 +875,8 @@ void loop() {
         touchHandled = false;
     }
 
-    if (screen == 0 && (uint32_t)(now - lastPageSwitchAt) >= AUTO_PAGE_MS) {
+    if (screen == 0 && !uiSlideActive() &&
+        (uint32_t)(now - lastPageSwitchAt) >= AUTO_PAGE_MS) {
         const uint8_t pages = uiPageCount(snapshot);
         if (pages > 1) {
             page = (uint8_t)((page + 1) % pages);
@@ -861,7 +885,8 @@ void loop() {
         lastPageSwitchAt = now;
     }
 
-    if (dirty || (uint32_t)(now - lastDrawAt) >= REDRAW_MS) {
+    if (!uiSlideActive() &&
+        (dirty || (uint32_t)(now - lastDrawAt) >= REDRAW_MS)) {
         uiDraw(tft, snapshot, page, currentWifiUiInfo(), currentServerUiInfo(),
                now, screen);
         lastDrawAt = now;

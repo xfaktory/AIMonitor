@@ -136,5 +136,18 @@ void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
             uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
             uint32_t nowMs, uint8_t screen = 0);
 
+// Плавный переход между экранами (горизонтальный слайд).
+// dir: +1 — новый экран въезжает справа (свайп влево), -1 — слева.
+// uiSlideStart сохраняет текущий кадр во втором буфере и рисует целевой экран.
+// false — анимация недоступна (нет второго буфера), нужна обычная перерисовка.
+bool uiSlideStart(const MonitorSnapshot& snapshot, uint8_t page,
+                  const WifiUiInfo& wifi, const ServerUiInfo& server,
+                  uint32_t nowMs, uint8_t screen, int8_t dir);
+bool uiSlideActive();
+// Рисует очередной кадр слайда; false — анимация завершена.
+bool uiSlideStep(LGFX_SC01Plus& tft, uint32_t nowMs);
+// true, если второй полноэкранный буфер создан (диагностика).
+bool uiSlideAvailable();
+
 // Экран загрузки/ожидания данных.
 void uiSplash(LGFX_SC01Plus& tft, const char* line1, const char* line2);

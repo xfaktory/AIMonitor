@@ -2,6 +2,7 @@
 
 #include <ArduinoJson.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "font_unifont_cyrillic.h"
 
@@ -42,9 +43,38 @@ const lgfx::U8g2font BODY(u8g2_font_unifont_t_cyrillic);
 const lgfx::IFont* const FONT_BOLD12 = &lgfx::fonts::FreeSansBold12pt7b;
 const lgfx::IFont* const FONT_BOLD18 = &lgfx::fonts::FreeSansBold18pt7b;
 
+constexpr uint32_t SLIDE_MS = 280;
+constexpr int SLIDE_CHUNK_ROWS = 16;
+
 LGFX_Sprite canvas;
+LGFX_Sprite canvasAlt;
+// Пинг-понг кадров: drawSprite — куда рисуем, frontSprite — что на экране.
+LGFX_Sprite* drawSprite = &canvas;
+LGFX_Sprite* frontSprite = nullptr;
 bool canvasInitialized = false;
 bool canvasReady = false;
+bool altReady = false;
+
+// Полоса внутренней DMA-памяти для компоновки кадров слайда.
+alignas(4) uint16_t slideChunk[UI_SCREEN_W * SLIDE_CHUNK_ROWS];
+LGFX_Sprite slideView;
+bool slideViewReady = false;
+
+bool slideActive = false;
+int8_t slideDir = 1;
+uint32_t slideStartAt = 0;
+uint8_t slideFrames = 0;
+LGFX_Sprite* slideIncoming = nullptr;
+LGFX_Sprite* slideOutgoing = nullptr;
+
+void swapCanvases() {
+    if (!altReady || frontSprite == nullptr) {
+        return;
+    }
+    LGFX_Sprite* tmp = drawSprite;
+    drawSprite = frontSprite;
+    frontSprite = tmp;
+}
 
 bool ensureCanvas() {
     if (canvasInitialized) {
@@ -58,6 +88,21 @@ bool ensureCanvas() {
         canvas.deleteSprite();
         canvas.setPsram(false);
         canvasReady = canvas.createSprite(UI_SCREEN_W, UI_SCREEN_H) != nullptr;
+    }
+    if (canvasReady) {
+        // Второй буфер нужен только для плавного перехода, он только в PSRAM.
+        canvasAlt.setColorDepth(16);
+        canvasAlt.setPsram(true);
+        altReady = canvasAlt.createSprite(UI_SCREEN_W, UI_SCREEN_H) != nullptr;
+        if (!altReady) {
+            canvasAlt.deleteSprite();
+        } else {
+            slideView.setColorDepth(16);
+            slideView.setBuffer(slideChunk, UI_SCREEN_W, SLIDE_CHUNK_ROWS, 16);
+            slideViewReady = true;
+        }
+        drawSprite = &canvas;
+        frontSprite = altReady ? &canvasAlt : nullptr;
     }
     return canvasReady;
 }
@@ -975,15 +1020,11 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     (void)nowMs;
 }
 
-}  // namespace
-
-void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
-            uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
-            uint32_t nowMs, uint8_t screen) {
-    const bool spriteReady = ensureCanvas();
-    lgfx::LovyanGFX* gfx = spriteReady
-        ? static_cast<lgfx::LovyanGFX*>(&canvas)
-        : static_cast<lgfx::LovyanGFX*>(&tft);
+// Полный кадр экрана в gfx (спрайт или дисплей напрямую).
+// screen: 0 — карточки сессий, 1 — статистика OpenCode Go.
+void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
+                  uint8_t page, const WifiUiInfo& wifi,
+                  const ServerUiInfo& server, uint32_t nowMs, uint8_t screen) {
     gfx->fillScreen(COLOR_BG);
 
     drawTopBar(gfx, wifi, server);
@@ -1039,23 +1080,158 @@ void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
     }
 
     drawFooter(gfx, snapshot, page, pages, screen, nowMs);
+}
 
-    if (spriteReady) {
-        canvas.pushSprite(&tft, 0, 0);
+// Компоновка и вывод кадра слайда: xIn — X-координата входящего экрана
+// (0 — входящий занимает весь экран, ±W — уходящий занимает весь экран).
+void pushSlideFrame(LGFX_SC01Plus& tft, int32_t xIn) {
+    const uint16_t* incoming =
+        static_cast<const uint16_t*>(slideIncoming->getBuffer());
+    const uint16_t* outgoing =
+        static_cast<const uint16_t*>(slideOutgoing->getBuffer());
+    const uint16_t* leftBuf;
+    const uint16_t* rightBuf;
+    int32_t leftSrcX;
+    int32_t leftW;
+    int32_t rightSrcX;
+    int32_t rightW;
+    if (xIn >= 0) {
+        // Входящий экран въезжает справа, уходящий уходит влево.
+        leftBuf = outgoing;
+        leftSrcX = UI_SCREEN_W - xIn;
+        leftW = xIn;
+        rightBuf = incoming;
+        rightSrcX = 0;
+        rightW = UI_SCREEN_W - xIn;
+    } else {
+        leftBuf = incoming;
+        leftSrcX = -xIn;
+        leftW = UI_SCREEN_W + xIn;
+        rightBuf = outgoing;
+        rightSrcX = 0;
+        rightW = -xIn;
     }
+    for (int32_t y = 0; y < UI_SCREEN_H; y += SLIDE_CHUNK_ROWS) {
+        const int32_t rows = (UI_SCREEN_H - y < SLIDE_CHUNK_ROWS)
+            ? (UI_SCREEN_H - y) : SLIDE_CHUNK_ROWS;
+        // Предыдущий чанк мог ещё читаться DMA — дожидаемся перед записью.
+        tft.waitDMA();
+        for (int32_t r = 0; r < rows; ++r) {
+            uint16_t* dst = slideChunk + r * UI_SCREEN_W;
+            const uint16_t* lrow =
+                leftBuf + (y + r) * UI_SCREEN_W + leftSrcX;
+            const uint16_t* rrow =
+                rightBuf + (y + r) * UI_SCREEN_W + rightSrcX;
+            if (leftW > 0) {
+                memcpy(dst, lrow, (size_t)leftW * sizeof(uint16_t));
+            }
+            if (rightW > 0) {
+                memcpy(dst + leftW, rrow, (size_t)rightW * sizeof(uint16_t));
+            }
+        }
+        slideView.pushSprite(&tft, 0, y);
+    }
+    tft.waitDMA();
+}
+
+}  // namespace
+
+void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
+            uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
+            uint32_t nowMs, uint8_t screen) {
+    const bool spriteReady = ensureCanvas();
+    if (!spriteReady) {
+        renderScreen(static_cast<lgfx::LovyanGFX*>(&tft), snapshot, page, wifi,
+                     server, nowMs, screen);
+        return;
+    }
+    // Буфер, в который рисуем, мог ещё читаться DMA предыдущего пуша.
+    tft.waitDMA();
+    renderScreen(static_cast<lgfx::LovyanGFX*>(drawSprite), snapshot, page, wifi,
+                 server, nowMs, screen);
+    drawSprite->pushSprite(&tft, 0, 0);
+    swapCanvases();
 }
 
 void uiSplash(LGFX_SC01Plus& tft, const char* line1, const char* line2) {
     const bool spriteReady = ensureCanvas();
     lgfx::LovyanGFX* gfx = spriteReady
-        ? static_cast<lgfx::LovyanGFX*>(&canvas)
+        ? static_cast<lgfx::LovyanGFX*>(drawSprite)
         : static_cast<lgfx::LovyanGFX*>(&tft);
+    if (spriteReady) {
+        tft.waitDMA();
+    }
     gfx->fillScreen(COLOR_BG);
     gfx->fillRect(0, 0, UI_SCREEN_W, 40, COLOR_HEADER);
     drawHeaderTitle(gfx);
     drawCentered(gfx, line1, 130, COLOR_TEXT, FONT_BOLD12);
     drawCentered(gfx, line2, 170, COLOR_MUTED);
     if (spriteReady) {
-        canvas.pushSprite(&tft, 0, 0);
+        drawSprite->pushSprite(&tft, 0, 0);
+        swapCanvases();
     }
+}
+
+bool uiSlideAvailable() {
+    return ensureCanvas() && altReady && slideViewReady &&
+           frontSprite != nullptr;
+}
+
+bool uiSlideActive() {
+    return slideActive;
+}
+
+bool uiSlideStart(const MonitorSnapshot& snapshot, uint8_t page,
+                  const WifiUiInfo& wifi, const ServerUiInfo& server,
+                  uint32_t nowMs, uint8_t screen, int8_t dir) {
+    if (slideActive || !ensureCanvas() || !altReady || !slideViewReady ||
+        frontSprite == nullptr) {
+        return false;
+    }
+    // Уходящий кадр уже лежит во frontSprite, целевой рисуем в свободный буфер.
+    renderScreen(static_cast<lgfx::LovyanGFX*>(drawSprite), snapshot, page, wifi,
+                 server, nowMs, screen);
+    slideIncoming = drawSprite;
+    slideOutgoing = frontSprite;
+    slideDir = dir < 0 ? -1 : 1;
+    // Отсчёт стартуем после рендера, чтобы первый кадр не «прыгал».
+    slideStartAt = millis();
+    slideFrames = 0;
+    slideActive = true;
+    return true;
+}
+
+bool uiSlideStep(LGFX_SC01Plus& tft, uint32_t nowMs) {
+    if (!slideActive) {
+        return false;
+    }
+    if (slideIncoming == nullptr || slideOutgoing == nullptr ||
+        !slideViewReady) {
+        slideActive = false;
+        return false;
+    }
+    const uint32_t elapsed = nowMs - slideStartAt;
+    if (elapsed >= SLIDE_MS) {
+        // Финальный кадр — целевой экран целиком.
+        slideActive = false;
+        slideIncoming->pushSprite(&tft, 0, 0);
+        swapCanvases();
+        slideIncoming = nullptr;
+        slideOutgoing = nullptr;
+        if (slideFrames > 0) {
+            Serial.printf("SLIDE dir=%d frames=%u ms=%lu\n", (int)slideDir,
+                          (unsigned)slideFrames, (unsigned long)elapsed);
+        }
+        return false;
+    }
+    const float p = (float)elapsed / (float)SLIDE_MS;
+    const float inv = 1.0f - p;
+    const float eased = 1.0f - inv * inv * inv;  // ease-out cubic
+    // xIn — левый край входящего экрана: в начале он полностью за кадром
+    // (±W), в конце — ровно на месте (0).
+    const int32_t offset = (int32_t)(eased * UI_SCREEN_W + 0.5f);
+    const int32_t xIn = slideDir * (UI_SCREEN_W - offset);
+    pushSlideFrame(tft, xIn);
+    ++slideFrames;
+    return true;
 }
