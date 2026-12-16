@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "font_archangelsk.h"
 #include "font_unifont_cyrillic.h"
 
 namespace {
@@ -38,14 +39,73 @@ constexpr int CARD_W = UI_SCREEN_W - 20;
 constexpr int CARD_H = 80;
 constexpr int CARD_GAP = 6;
 constexpr int CARD_Y = 94;
-constexpr int FOOTER_Y = UI_SCREEN_H - 38;
-constexpr int FOOTER_LINE_H = 18;
+constexpr int FOOTER_Y = UI_SCREEN_H - 40;
+constexpr int FOOTER_LINE_H = 19;
 constexpr uint32_t LINK_TIMEOUT_MS = 10000;
 
-// U8g2 Unifont 16px: Latin + Cyrillic.
-const lgfx::U8g2font BODY(u8g2_font_unifont_t_cyrillic);
-const lgfx::IFont* const FONT_BOLD12 = &lgfx::fonts::FreeSansBold12pt7b;
-const lgfx::IFont* const FONT_BOLD18 = &lgfx::fonts::FreeSansBold18pt7b;
+// Archangelsk отличается от прежних шрифтов метриками: строка 19 px вместо
+// 16 у Unifont, прописные на 1-2 px выше. COUNT_CAP_TOP — отступ от верха
+// ячейки текста до верха цифр (см. src/font_archangelsk.h).
+constexpr int COUNT_CAP_TOP = FONT_ARCHANGELSK_COUNT_CAP_TOP;
+// X подписей справа от крупного счётчика: «88» в 40 px доходит до x=62.
+constexpr int COUNT_TEXT_X = 70;
+
+// Шрифты интерфейса — Archangelsk (tools/fonts/Archangelsk.ttf), которые
+// tools/gen_fonts.py превращает в VLW (lgfx::VLWfont, 8 бит/пиксель, AA).
+// Таблицы VLW раскладываются в PSRAM при первой отрисовке текста.
+lgfx::VLWfont fontBodyVlw;
+lgfx::VLWfont fontTitleVlw;
+lgfx::VLWfont fontCountVlw;
+lgfx::PointerWrapper fontBodyData(font_archangelsk_body,
+                                  sizeof(font_archangelsk_body));
+lgfx::PointerWrapper fontTitleData(font_archangelsk_title,
+                                   sizeof(font_archangelsk_title));
+lgfx::PointerWrapper fontCountData(font_archangelsk_count,
+                                   sizeof(font_archangelsk_count));
+// Запасной шрифт, если VLW-таблицы не удалось разместить в PSRAM.
+const lgfx::U8g2font FALLBACK_FONT(u8g2_font_unifont_t_cyrillic);
+bool fontsLoaded = false;
+bool fontsFailed = false;
+
+bool ensureFonts() {
+    if (fontsLoaded) {
+        return true;
+    }
+    if (fontsFailed) {
+        return false;
+    }
+    fontsLoaded = fontBodyVlw.loadFont(&fontBodyData) &&
+                  fontTitleVlw.loadFont(&fontTitleData) &&
+                  fontCountVlw.loadFont(&fontCountData);
+    if (!fontsLoaded) {
+        fontsFailed = true;
+    }
+    return fontsLoaded;
+}
+
+// Основной текст: Archangelsk 18 px (Latin + Cyrillic).
+const lgfx::IFont* bodyFont() {
+    if (!ensureFonts()) {
+        return &FALLBACK_FONT;
+    }
+    return &fontBodyVlw;
+}
+
+// Заголовки/крупные подписи: Archangelsk 26 px.
+const lgfx::IFont* titleFont() {
+    if (!ensureFonts()) {
+        return &FALLBACK_FONT;
+    }
+    return &fontTitleVlw;
+}
+
+// Крупный счётчик сессий: Archangelsk 40 px (только цифры).
+const lgfx::IFont* countFont() {
+    if (!ensureFonts()) {
+        return &FALLBACK_FONT;
+    }
+    return &fontCountVlw;
+}
 
 constexpr uint32_t SLIDE_MS = 280;
 constexpr int SLIDE_CHUNK_ROWS = 16;
@@ -112,7 +172,7 @@ bool ensureCanvas() {
 }
 
 void useBody(lgfx::LovyanGFX* gfx, uint16_t color) {
-    gfx->setFont(&BODY);
+    gfx->setFont(bodyFont());
     gfx->setTextColor(color);
     gfx->setTextDatum(lgfx::textdatum_t::top_left);
 }
@@ -250,8 +310,11 @@ void drawCentered(lgfx::LovyanGFX* gfx, const String& text, int y,
     } else {
         useBody(gfx, color);
     }
-    int x = (UI_SCREEN_W - gfx->textWidth(text.c_str())) / 2;
-    gfx->drawString(text.c_str(), x, y);
+    // Archangelsk шире Unifont: длинную строку обрезаем по ширине экрана,
+    // иначе центрирование уводит её за край.
+    const String clipped = clipText(gfx, text, UI_SCREEN_W - 24);
+    int x = (UI_SCREEN_W - gfx->textWidth(clipped.c_str())) / 2;
+    gfx->drawString(clipped.c_str(), x, y);
 }
 
 // Монохромная Wi-Fi иконка 24x16 (MSB-first), цвет задаётся при отрисовке.
@@ -829,11 +892,13 @@ bool uiCanvasActive() {
 }
 
 void drawHeaderTitle(lgfx::LovyanGFX* gfx) {
-    useFont(gfx, FONT_BOLD12, COLOR_ACCENT);
+    // Archangelsk 26 px: прописные занимают 7+5..7+21, baseline 28.
+    useFont(gfx, titleFont(), COLOR_ACCENT);
     const int clineWidth = gfx->textWidth("CLINE");
     gfx->drawString("CLINE", 12, 7);
+    // Тело 18 px — baseline на той же линии: 13 + 15 = 28.
     useBody(gfx, COLOR_MUTED);
-    gfx->drawString("monitor", 12 + clineWidth + 4, 12);
+    gfx->drawString("monitor", 12 + clineWidth + 4, 13);
 }
 
 namespace {
@@ -904,8 +969,9 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                   uint32_t nowMs) {
     const GoStatsInfo& go = snapshot.go;
     if (!go.available) {
-        drawCentered(gfx, "OPENCODE GO", 170, COLOR_ACCENT, FONT_BOLD12);
-        drawCentered(gfx, "Нет данных статистики", 210, COLOR_TEXT, FONT_BOLD12);
+        drawCentered(gfx, "OPENCODE GO", 165, COLOR_ACCENT, titleFont());
+        drawCentered(gfx, "Нет данных статистики", 205, COLOR_TEXT,
+                     titleFont());
         String message = go.error;
         if (message.isEmpty()) {
             message = "Укажите API key в настройках ПК";
@@ -917,15 +983,15 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     }
 
     // Title + plan ------------------------------------------------------
-    useFont(gfx, FONT_BOLD12, COLOR_ACCENT);
-    gfx->drawString("OPENCODE GO", 12, 46);
+    useFont(gfx, titleFont(), COLOR_ACCENT);
+    gfx->drawString("OPENCODE GO", 12, 44);
     String plan = go.plan;
     if (plan.isEmpty()) {
         plan = "Go";
     }
     useBody(gfx, COLOR_TEXT);
     const int planW = gfx->textWidth(plan.c_str());
-    gfx->drawString(plan.c_str(), UI_SCREEN_W - 12 - planW, 48);
+    gfx->drawString(plan.c_str(), UI_SCREEN_W - 12 - planW, 50);
 
     // Subscription and forecast ----------------------------------------
     useBody(gfx, COLOR_MUTED);
@@ -975,7 +1041,7 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
         const String percentText = meter.present
             ? (String((unsigned)meter.percent) + "%")
             : String("—");
-        useFont(gfx, FONT_BOLD12, color);
+        useFont(gfx, titleFont(), color);
         const int pctW = gfx->textWidth(percentText.c_str());
         gfx->drawString(percentText.c_str(), x + w - 10 - pctW, y + 4);
 
@@ -998,39 +1064,41 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
             ? (String("сброс ") +
                (meter.resetsLabel.isEmpty() ? String("—") : meter.resetsLabel))
             : String("нет данных");
-        gfx->drawString(clipText(gfx, reset, w - 26).c_str(), barX, y + 34);
+        gfx->drawString(clipText(gfx, reset, w - 26).c_str(), barX, y + 33);
     }
 
     // Models table (под лимитами) ---------------------------------------
     useBody(gfx, COLOR_MUTED);
-    gfx->drawString("МОДЕЛИ", 12, 290);
+    gfx->drawString("МОДЕЛИ", 12, 288);
 
+    // Колонки разнесены под более широкий Archangelsk 18 px:
+    // имя (12..117), запросы (…170), стоимость (…245), доля (…308).
     const int nameX = 12;
-    const int reqRight = 196;
-    const int costRight = 250;
+    const int reqRight = 170;
+    const int costRight = 245;
     const int shareRight = UI_SCREEN_W - 12;
     useBody(gfx, COLOR_MUTED);
-    gfx->drawString("модель", nameX, 308);
+    gfx->drawString("модель", nameX, 306);
     const String reqHead = "запр.";
     gfx->drawString(reqHead.c_str(),
-                    reqRight - gfx->textWidth(reqHead.c_str()), 308);
+                    reqRight - gfx->textWidth(reqHead.c_str()), 306);
     const String costHead = "$";
     gfx->drawString(costHead.c_str(),
-                    costRight - gfx->textWidth(costHead.c_str()), 308);
+                    costRight - gfx->textWidth(costHead.c_str()), 306);
     const String shareHead = "доля";
     gfx->drawString(shareHead.c_str(),
-                    shareRight - gfx->textWidth(shareHead.c_str()), 308);
+                    shareRight - gfx->textWidth(shareHead.c_str()), 306);
 
     if (go.modelCount == 0) {
         useBody(gfx, COLOR_MUTED);
-        gfx->drawString("нет данных", nameX, 330);
+        gfx->drawString("нет данных", nameX, 326);
         return;
     }
     for (uint8_t i = 0; i < go.modelCount; ++i) {
         const GoModelInfo& model = go.models[i];
-        const int y = 328 + (int)i * 18;
+        const int y = 324 + (int)i * 18;
         useBody(gfx, COLOR_TEXT);
-        gfx->drawString(clipText(gfx, model.name, 130).c_str(), nameX, y);
+        gfx->drawString(clipText(gfx, model.name, 105).c_str(), nameX, y);
         useBody(gfx, COLOR_MUTED);
         const String requests = String((unsigned long)model.requests);
         gfx->drawString(requests.c_str(),
@@ -1066,17 +1134,22 @@ void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
         char countText[16];
         snprintf(countText, sizeof(countText), "%lu",
                  (unsigned long)snapshot.count);
-        useFont(gfx, FONT_BOLD18, COLOR_TEXT);
-        gfx->drawString(countText, 14, 44);
+        // Archangelsk 40 px: верх цифр на COUNT_CAP_TOP ниже ячейки, поэтому
+        // ячейку поднимаем, чтобы цифры заняли 45..69 (как раньше).
+        useFont(gfx, countFont(), COLOR_TEXT);
+        gfx->drawString(countText, 14, 45 - COUNT_CAP_TOP);
+        // Подписи правее: «88» в 40 px шире прежнего FreeSansBold18.
         useBody(gfx, COLOR_TEXT);
-        gfx->drawString("активных", 60, 50);
+        gfx->drawString("активных", COUNT_TEXT_X, 50);
 
         String liveText = "живых " + String(snapshot.liveCount);
         if (snapshot.completedCount > 0) {
             liveText += " · завершено " + String(snapshot.completedCount);
         }
         useBody(gfx, COLOR_MUTED);
-        gfx->drawString(clipText(gfx, liveText, UI_SCREEN_W - 72).c_str(), 60, 68);
+        gfx->drawString(
+            clipText(gfx, liveText, UI_SCREEN_W - COUNT_TEXT_X - 12).c_str(),
+            COUNT_TEXT_X, 68);
 
         // Cards --------------------------------------------------------
         if (snapshot.sessionCount == 0) {
@@ -1089,7 +1162,7 @@ void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                 title = "Данные устарели";
                 subtitle = "Список очищен: нет обновлений от Cline";
             }
-            drawCentered(gfx, title, 190, COLOR_TEXT, FONT_BOLD12);
+            drawCentered(gfx, title, 185, COLOR_TEXT, titleFont());
             drawCentered(gfx, subtitle, 226, COLOR_MUTED);
             drawCentered(gfx, "Cline Monitor по Wi-Fi", 250, COLOR_ACCENT);
         } else {
@@ -1190,7 +1263,7 @@ void uiSplash(LGFX_SC01Plus& tft, const char* line1, const char* line2) {
     gfx->fillScreen(COLOR_BG);
     gfx->fillRect(0, 0, UI_SCREEN_W, 40, COLOR_HEADER);
     drawHeaderTitle(gfx);
-    drawCentered(gfx, line1, 200, COLOR_TEXT, FONT_BOLD12);
+    drawCentered(gfx, line1, 200, COLOR_TEXT, titleFont());
     drawCentered(gfx, line2, 240, COLOR_MUTED);
     if (spriteReady) {
         drawSprite->pushSprite(&tft, 0, 0);

@@ -260,12 +260,42 @@ platformio.ini              — сборка (board, lib_deps, USB-CDC, rotation
 src/main.cpp                — USB-CDC + Wi-Fi (esp_wifi/lwIP), тач, страницы
 src/display.hpp             — ST7796 8080 + FT5x06 + подсветка
 src/ui.hpp / ui.cpp         — JSON-разбор и отрисовка интерфейса
-src/font_unifont_cyrillic.h — U8g2 Unifont (Latin+Cyrillic), OFL/GPLv2+ exception
+src/font_archangelsk.h      — шрифты Archangelsk (VLW, 3 кегля), генерируется скриптом
+src/font_unifont_cyrillic.h — запасной U8g2 Unifont (Latin+Cyrillic), OFL/GPLv2+ exception
+tools/gen_fonts.py          — TTF → VLW-заголовок (Pillow + fontTools)
+tools/fonts/Archangelsk.ttf — исходный шрифт Archangelsk (Podobin Free Font, 2005)
 host/cline_serial_bridge.py — TCP → COM/USB-CDC мост (USB-режим)
 host/requirements.txt       — pyserial
 run_demo.bat                — USB-режим: монитор в трее + мост
 run_wifi.bat                — Wi-Fi-режим: только монитор в трее
 ```
+
+## Шрифты
+
+Интерфейс набран шрифтом **Archangelsk** (Podobin Free Font, 2005; Latin +
+Cyrillic, капс-стиль). Из TTF `tools/gen_fonts.py` делает три набора VLW
+(`lgfx::VLWfont`, 8 бит на пиксель, антиалиасинг) в `src/font_archangelsk.h`:
+
+| Набор | Размер | Где используется |
+| --- | --- | --- |
+| `font_archangelsk_body` | 18 px, строка 19 px | весь основной текст, бейджи, футер |
+| `font_archangelsk_title` | 26 px, строка 27 px | «CLINE», «OPENCODE GO», проценты лимитов, заголовки пустых состояний |
+| `font_archangelsk_count` | 40 px (только цифры) | крупный счётчик сессий |
+
+Прописные буквы Archangelsk начинаются на `FONT_ARCHANGELSK_*_CAP_TOP`
+пикселей ниже верха ячейки текста (4/5/8 px), а строка выше, чем у прежних
+шрифтов, поэтому координаты подписей и колонок в `src/ui.cpp` подобраны под
+эти метрики; длинные строки обрезаются по измеренной ширине (`clipText`).
+
+Пересобрать заголовок после замены TTF:
+
+```powershell
+.venv\Scripts\python.exe -m pip install pillow fonttools
+.venv\Scripts\python.exe tools\gen_fonts.py
+```
+
+Таблицы VLW раскладываются в PSRAM при первой отрисовке (`ensureFonts()`);
+если места не хватит, интерфейс молча переключается на запасной Unifont 16px.
 
 ## Ограничения
 
@@ -284,5 +314,7 @@ run_wifi.bat                — Wi-Fi-режим: только монитор в
 - Удержание завершённой сессии — 10 минут с момента обнаружения остановки.
 - Причина остановки берётся из статуса Cline: completed/failed/cancelled/idle.
 - plan/act определяется по последнему `<user_input mode="...">` в истории.
-- Кириллица отображается шрифтом Unifont 16px; очень длинные заголовки
-  обрезаются многоточием.
+- Основной текст — Archangelsk 18 px (строка 19 px), заголовки — 26 px,
+  счётчик — 40 px; строки шире, чем у Unifont, поэтому в карточках и таблице
+  моделей текст раньше упирается в многоточие. Очень длинные заголовки,
+  подписи и названия моделей обрезаются многоточием.
