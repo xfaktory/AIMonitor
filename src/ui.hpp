@@ -130,6 +130,9 @@ uint8_t uiPageCount(const MonitorSnapshot& snapshot);
 // true, если полноэкранный буфер создан в PSRAM (диагностика).
 bool uiCanvasActive();
 
+// true, если VLW-шрифты Archangelsk загружены в PSRAM; false — откат на Unifont.
+bool uiFontsActive();
+
 // Рисует экран в полноэкранный sprite (PSRAM) либо напрямую.
 // screen: 0 — карточки сессий, 1 — статистика OpenCode Go.
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,

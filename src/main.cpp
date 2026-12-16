@@ -763,6 +763,7 @@ void setup() {
         "LCD %dx%d sprite=%d slide=%d ready\n", tft.width(), tft.height(),
         uiCanvasActive() ? 1 : 0, uiSlideAvailable() ? 1 : 0
     );
+    Serial.printf("FONTS archangelsk=%d\n", uiFontsActive() ? 1 : 0);
 }
 
 void loop() {

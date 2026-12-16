@@ -891,6 +891,10 @@ bool uiCanvasActive() {
     return canvasReady;
 }
 
+bool uiFontsActive() {
+    return ensureFonts();
+}
+
 void drawHeaderTitle(lgfx::LovyanGFX* gfx) {
     // Archangelsk 26 px: прописные занимают 7+5..7+21, baseline 28.
     useFont(gfx, titleFont(), COLOR_ACCENT);
