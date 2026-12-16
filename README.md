@@ -24,7 +24,8 @@ PlatformIO (Arduino + LovyanGFX + ArduinoJson); для Wi-Fi на PC не нуж
   экране не выводятся;
 - количество активных/живых и завершённых (удерживаемых 10 минут);
 - карточки (4 на страницу): заголовок — последний активный запрос пользователя
-  (кириллица), рабочая папка,
+  (кириллица), папка проекта (только последняя папка пути, например
+  `clineMonitor`),
   модель, PID, время последнего запроса/токены, режим **PLAN/ACT**;
   у активной задачи время идёт от начала последнего запроса пользователя
   (`<user_input>`), а у остановленной/завершённой оно фиксируется на моменте
@@ -186,7 +187,9 @@ Cline Monitor в трее.
 Прошивка разбирает `count`, `live_count`, `port`, `sessions[]` (активные),
 `recent[]` (остановленные за последние 15 минут) и `superseded[]` (ID сессий,
 замещённых Reset Chat, — удаляются из состояния экрана). Поля сессии:
-`session_id`, `title`, `workspace_root`, `model`, `effective_status`,
+`session_id`, `title`, `workspace_root`, `workspace_name` (только папка
+проекта; если поля нет — берётся из `workspace_root`), `model`,
+`effective_status`,
 `is_live`, `pid`, `request_duration_seconds` (время последнего запроса;
 если поля нет — используется `duration_seconds`), `total_tokens`,
 `action_mode`, `stop_reason_text`. Устройство хранит до 16 записей и

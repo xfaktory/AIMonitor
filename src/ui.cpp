@@ -525,10 +525,27 @@ void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y) {
 
 namespace {
 
+// Последняя папка пути — папка проекта: "C:\work\demo" -> "demo".
+String projectFolder(const String& path) {
+    String text = path;
+    text.trim();
+    while (text.length() > 0 &&
+           (text.endsWith("/") || text.endsWith("\\"))) {
+        text.remove(text.length() - 1);
+    }
+    int slash = text.lastIndexOf('/');
+    const int backslash = text.lastIndexOf('\\');
+    if (backslash > slash) {
+        slash = backslash;
+    }
+    return slash >= 0 ? text.substring(slash + 1) : text;
+}
+
 void readSession(JsonObject item, SessionInfo& session) {
     const char* id = item["session_id"] | "";
     const char* title = item["title"] | "";
     const char* workspace = item["workspace_root"] | "";
+    const char* workspaceName = item["workspace_name"] | "";
     const char* model = item["model"] | "";
     const char* mode = item["action_mode"] | "";
     const char* reason = item["stop_reason_text"] | "";
@@ -538,7 +555,11 @@ void readSession(JsonObject item, SessionInfo& session) {
     }
     session.sessionId = id;
     session.title = title;
-    session.workspace = workspace;
+    // В карточке — только папка проекта; старый сервер шлёт полный путь
+    // в workspace_root, поэтому имя папки извлекается на устройстве.
+    session.workspace = workspaceName[0] != '\0'
+        ? String(workspaceName)
+        : projectFolder(String(workspace));
     session.model = model;
     session.mode = mode;
     session.reason = reason;
