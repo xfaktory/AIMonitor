@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include "display.hpp"
 
 #define UI_MAX_SESSIONS 16
@@ -12,6 +13,44 @@
 #define UI_SCREEN_W 320
 #define UI_SCREEN_H 480
 
+// WS2812-индикация (8-pin extension connector WT32-SC01 Plus: GPIO21 свободен).
+#ifndef LED_GPIO
+#define LED_GPIO 21
+#endif
+#ifndef LED_COUNT
+#define LED_COUNT 5
+#endif
+#ifndef LED_BRIGHTNESS_DEFAULT
+#define LED_BRIGHTNESS_DEFAULT 48
+#endif
+
+// Пульсация. Экран: карточки NEEDS и остановленные пульсируют 10 с на 100 %,
+// затем статичны; NEEDS дополнительно напоминает о себе сериями каждые 30 с
+// (3 волны по 900 мс), пока ждёт ответа. Пониженная фаза (35 %) — только у
+// ленты WS2812: NEEDS — 35 % бессрочно; остановленные — 35 % ещё 60 с, затем
+// ровные 35 %.
+#define UI_PULSE_FRAME_MS 70
+#define UI_PULSE_FULL_MS 10000
+#define UI_PULSE_FADE_MS 60000
+#define UI_PULSE_FADE_LEVEL 35
+#define UI_PULSE_NEEDS_FULL_MS 10000
+#define UI_PULSE_NEEDS_LEVEL 35
+#define UI_PULSE_NEEDS_PERIOD_MS 900
+#define UI_PULSE_DONE_PERIOD_MS 1600
+#define UI_PULSE_NEEDS_REMIND_MS 30000
+#define UI_PULSE_NEEDS_REMIND_WAVES 3
+
+// NEEDS по умолчанию тапом не глушится: карточка должна звать, пока агент ждёт.
+#ifndef UI_PULSE_DISMISS_NEEDS
+#define UI_PULSE_DISMISS_NEEDS 0
+#endif
+
+// Эвристика NEEDS без поля needs_user: активная сессия в idle считается
+// ожидающей пользователя. По умолчанию выключена.
+#ifndef NEEDS_FROM_IDLE
+#define NEEDS_FROM_IDLE 0
+#endif
+
 struct SessionInfo {
     String sessionId;
     String title;
@@ -20,6 +59,10 @@ struct SessionInfo {
     String status;   // running/stale/completed/failed/cancelled/idle/stopped
     String mode;     // plan / act
     String reason;   // причина остановки
+    // Агент ждёт действия пользователя (подтверждение инструмента/вопрос).
+    bool needs = false;
+    String needsText;
+    uint32_t needsSince = 0;
     bool live = false;
     bool active = false;
     bool seenActive = false;
@@ -61,6 +104,34 @@ struct GoStatsInfo {
     GoModelInfo models[UI_MAX_GO_MODELS];
 };
 
+// Настройки индикации: приходят от сервера в необязательном блоке "ui"
+// снимка (разреженно — только изменённые ключи), хранятся в NVS.
+struct UiConfig {
+    // Лента WS2812.
+    bool ledEnabled = true;
+    uint8_t ledBrightness = LED_BRIGHTNESS_DEFAULT;  // 1..255
+    String ledMode = "status";                        // status | sessions | off
+    // Пульсация карточек.
+    uint32_t pulseFullMs = UI_PULSE_FULL_MS;
+    uint32_t pulseFadeMs = UI_PULSE_FADE_MS;
+    uint8_t pulseFadeLevel = UI_PULSE_FADE_LEVEL;
+    uint32_t needsFullMs = UI_PULSE_NEEDS_FULL_MS;
+    uint8_t needsLevel = UI_PULSE_NEEDS_LEVEL;
+    uint32_t needsPeriodMs = UI_PULSE_NEEDS_PERIOD_MS;
+    uint32_t donePeriodMs = UI_PULSE_DONE_PERIOD_MS;
+    // Напоминание NEEDS на экране: каждые needsRemindMs — серия из
+    // needsRemindWaves волн (needsRemindMs == 0 — напоминания выключены).
+    uint32_t needsRemindMs = UI_PULSE_NEEDS_REMIND_MS;
+    uint8_t needsRemindWaves = UI_PULSE_NEEDS_REMIND_WAVES;
+    bool dismissNeeds = UI_PULSE_DISMISS_NEEDS != 0;
+    // Цвета ленты, 0xRRGGBB.
+    uint32_t workA = 0x8B5CF6;     // фиолетовый
+    uint32_t workB = 0x38BDF8;     // голубой
+    uint32_t needsColor = 0xFB923C;
+    uint32_t errorColor = 0xF87171;
+    uint32_t doneColor = 0x22C55E;
+};
+
 // То, что приходит в одном JSON-снимке.
 struct IncomingSnapshot {
     uint32_t count = 0;
@@ -75,6 +146,9 @@ struct IncomingSnapshot {
     String superseded[UI_MAX_SUPERSEDED];
     bool hasGo = false;
     GoStatsInfo go;
+    // Блок "ui": итоговая конфигурация после наложения на текущую.
+    bool hasUi = false;
+    UiConfig ui;
 };
 
 // Состояние устройства: активные + удержанные завершённые.
@@ -90,6 +164,7 @@ struct MonitorSnapshot {
     uint8_t sessionCount = 0;
     SessionInfo sessions[UI_MAX_SESSIONS];
     GoStatsInfo go;
+    UiConfig ui;
 };
 
 // Состояние Wi-Fi для индикатора в заголовке экрана.
@@ -117,8 +192,20 @@ struct ServerUiInfo {
     ServerUiState state = ServerUiState::Unconfigured;
 };
 
-// Разбирает одну JSON-строку снимка Cline Monitor.
-bool parseSnapshot(const String& line, IncomingSnapshot& out);
+// Блок настроек индикации ("ui") из JSON: накладывает присутствующие секции
+// led/pulse/colors на cfg, отсутствующие ключи не трогает.
+bool uiConfigPatchFromObject(JsonObject source, UiConfig& cfg);
+// Сериализация конфигурации в JSON-объект {"led":..,"pulse":..,"colors":..}.
+void uiConfigWriteJson(JsonObject target, const UiConfig& cfg);
+String uiConfigToJson(const UiConfig& cfg);
+// Разбор сохранённой строки uiConfigToJson (cfg предварительно = дефолты).
+bool uiConfigFromJson(const String& json, UiConfig& cfg);
+bool uiConfigEquals(const UiConfig& a, const UiConfig& b);
+
+// Разбирает одну JSON-строку снимка Cline Monitor. baseUi — текущая
+// конфигурация индикации: блок "ui" снимка накладывается на неё (разреженно).
+bool parseSnapshot(const String& line, IncomingSnapshot& out,
+                   const UiConfig& baseUi);
 
 // Сливает снимок с состоянием: активные + 10 минут завершённых.
 void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
@@ -133,11 +220,25 @@ bool uiCanvasActive();
 // true, если VLW-шрифты Archangelsk загружены в PSRAM; false — откат на Unifont.
 bool uiFontsActive();
 
+// Волна пульсации 0..255 (синус-таблица) с периодом periodMs; общая для
+// карточек и ленты WS2812.
+uint8_t uiPulseLevel(uint32_t nowMs, uint32_t periodMs);
+
+// true, если хотя бы одна видимая карточка на странице сейчас пульсирует.
+bool uiPulseNeeded(const MonitorSnapshot& snapshot, uint8_t page,
+                   uint8_t screen, uint32_t nowMs, uint32_t dismissAt);
+
+// Частичная перерисовка пульсирующих карточек (маленький sprite в PSRAM).
+// Если sprite недоступен, ничего не делает.
+void uiPulseDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
+                 uint8_t page, uint32_t nowMs, uint32_t dismissAt);
+
 // Рисует экран в полноэкранный sprite (PSRAM) либо напрямую.
 // screen: 0 — карточки сессий, 1 — статистика OpenCode Go.
+// dismissAt: тап-приглушение пульсации (события старше него не пульсируют).
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
             uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
-            uint32_t nowMs, uint8_t screen = 0);
+            uint32_t nowMs, uint8_t screen = 0, uint32_t dismissAt = 0);
 
 // Плавный переход между экранами (горизонтальный слайд).
 // dir: +1 — новый экран въезжает справа (свайп влево), -1 — слева.
@@ -145,7 +246,8 @@ void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
 // false — анимация недоступна (нет второго буфера), нужна обычная перерисовка.
 bool uiSlideStart(const MonitorSnapshot& snapshot, uint8_t page,
                   const WifiUiInfo& wifi, const ServerUiInfo& server,
-                  uint32_t nowMs, uint8_t screen, int8_t dir);
+                  uint32_t nowMs, uint8_t screen, int8_t dir,
+                  uint32_t dismissAt = 0);
 bool uiSlideActive();
 // Рисует очередной кадр слайда; false — анимация завершена.
 bool uiSlideStep(LGFX_SC01Plus& tft, uint32_t nowMs);

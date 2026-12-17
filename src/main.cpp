@@ -21,6 +21,8 @@
 #include <freertos/task.h>
 
 #include "display.hpp"
+#include "led_status.hpp"
+#include "leds.hpp"
 #include "ui.hpp"
 
 namespace {
@@ -38,6 +40,9 @@ constexpr uint32_t WIFI_FRESH_MS = 10000;
 constexpr uint32_t SERVER_FRESH_MS = 10000;
 constexpr uint32_t WIFI_FAIL_MS = 25000;
 constexpr uint16_t DEFAULT_SERVER_PORT = 63536;
+constexpr uint32_t LED_FRAME_MS = 50;
+constexpr uint32_t LED_TEST_MS = 2000;
+constexpr uint32_t PULSE_LOG_MS = 5000;
 
 LGFX_SC01Plus tft;
 MonitorSnapshot snapshot;
@@ -78,6 +83,21 @@ uint16_t touchLastX = 0;
 uint16_t touchLastY = 0;
 uint32_t touchStartAt = 0;
 bool dirty = true;
+
+// Тап-приглушение пульсации: события со штампом не новее pulseDismissAt
+// больше не мигают; новые события запускают пульсацию заново.
+uint32_t pulseDismissAt = 0;
+uint32_t lastPulseAt = 0;
+uint32_t pulseLogAt = 0;
+uint32_t pulseLogFrames = 0;
+uint32_t pulseLogMsSum = 0;
+uint32_t pulseLogMsMax = 0;
+
+// Лента WS2812 и последняя сохранённая в NVS конфигурация индикации.
+Ws2812Strip ledStrip;
+UiConfig persistedUi;
+uint32_t lastLedAt = 0;
+uint32_t ledTestUntil = 0;
 
 bool takeNet(uint32_t waitMs = 200) {
     if (netMutex == nullptr) {
@@ -216,6 +236,8 @@ void sendStatus(const char* eventName, bool ok = false) {
     wifi["last_data_age"] =
         lastWifiDataAt ? (int32_t)((millis() - lastWifiDataAt) / 1000) : -1;
     wifi["transport"] = wifiTransportActive() ? "wifi" : "none";
+    // Текущая конфигурация индикации: то, что реально применено на плате.
+    uiConfigWriteJson(doc["ui"].to<JsonObject>(), snapshot.ui);
     sendJson(doc);
 }
 
@@ -227,6 +249,57 @@ void loadWifiSettings() {
     serverPort = preferences.getUShort("port", DEFAULT_SERVER_PORT);
     wifiConfigured = !wifiSsid.isEmpty() && serverPort != 0 &&
                      parseIpv4(serverHost);
+}
+
+// Настройки индикации: дефолты → сохранённый в NVS JSON. Серверный блок "ui"
+// в снимке накладывается поверх и при изменении сохраняется.
+void loadUiSettings() {
+    snapshot.ui = UiConfig();
+    const String stored = preferences.getString("ui_cfg", "");
+    if (stored.length() > 0) {
+        UiConfig loaded = UiConfig();
+        if (uiConfigFromJson(stored, loaded)) {
+            snapshot.ui = loaded;
+        }
+    }
+    persistedUi = snapshot.ui;
+}
+
+void saveUiSettings() {
+    preferences.putString("ui_cfg", uiConfigToJson(snapshot.ui));
+    persistedUi = snapshot.ui;
+}
+
+void initLeds() {
+    const bool ok = ledStrip.begin(LED_GPIO, LED_COUNT);
+    Serial.printf(
+        "LED ready=%d gpio=%d count=%d br=%u mode=%s\n",
+        ok ? 1 : 0, (int)LED_GPIO, (int)LED_COUNT,
+        (unsigned)snapshot.ui.ledBrightness, snapshot.ui.ledMode.c_str()
+    );
+}
+
+// Кадр ленты: приоритет NEEDS → работа → ошибка → завершено.
+void updateLeds(uint32_t now) {
+    if (!ledStrip.ready()) {
+        return;
+    }
+    Rgb frame[LED_COUNT];
+    if (ledTestUntil != 0) {
+        if ((int32_t)(now - ledTestUntil) < 0) {
+            // Служебный тест: бегущая радуга ~2 с.
+            for (uint8_t i = 0; i < LED_COUNT; ++i) {
+                const uint8_t pos =
+                    (uint8_t)((now / 6 + (uint32_t)i * 256 / LED_COUNT) & 0xFF);
+                frame[i] = ledWheel(pos);
+            }
+            ledStrip.show(frame, snapshot.ui.ledBrightness);
+            return;
+        }
+        ledTestUntil = 0;
+    }
+    computeLedFrame(snapshot, snapshot.ui, now, frame);
+    ledStrip.show(frame, snapshot.ui.ledBrightness);
 }
 
 void initWifiHardware() {
@@ -474,6 +547,28 @@ void handleControlLine(const String& line) {
         sendStatus("wifi_forget", true);
         return;
     }
+    // Настройки индикации локально (отладка/без сервера): те же секции
+    // led/pulse/colors, что и в блоке "ui" снимка. Серверный блок "ui"
+    // при следующем снимке имеет приоритет.
+    if (!strcmp(command, "led") || !strcmp(command, "ui_config")) {
+        if (!uiConfigPatchFromObject(doc.as<JsonObject>(), snapshot.ui)) {
+            sendError("no led/pulse/colors sections");
+            return;
+        }
+        saveUiSettings();
+        Serial.printf(
+            "UI cfg led=%d br=%u mode=%s\n", snapshot.ui.ledEnabled ? 1 : 0,
+            (unsigned)snapshot.ui.ledBrightness, snapshot.ui.ledMode.c_str()
+        );
+        sendStatus(command, true);
+        return;
+    }
+    if (!strcmp(command, "led_test")) {
+        ledTestUntil = millis() + LED_TEST_MS;
+        Serial.println("LED test");
+        sendStatus("led_test", true);
+        return;
+    }
     sendError("unknown cmd");
 }
 
@@ -608,23 +703,33 @@ void processSnapshotLine(const String& line, bool viaWifi) {
         Serial.println("ERR parse too long");
         return;
     }
-    if (!parseSnapshot(line, incoming)) {
+    if (!parseSnapshot(line, incoming, snapshot.ui)) {
         Serial.printf("ERR parse len=%u\n", (unsigned)line.length());
         return;
     }
     const bool first = !snapshot.valid;
     mergeSnapshot(snapshot, incoming, millis());
     snapshot.viaWifi = viaWifi;
+    // Блок "ui" от сервера: при изменении сохраняем в NVS (переживает
+    // перезагрузку и работает без сервера).
+    if (incoming.hasUi && !uiConfigEquals(snapshot.ui, persistedUi)) {
+        saveUiSettings();
+        Serial.printf(
+            "UI cfg led=%d br=%u mode=%s\n", snapshot.ui.ledEnabled ? 1 : 0,
+            (unsigned)snapshot.ui.ledBrightness, snapshot.ui.ledMode.c_str()
+        );
+    }
     const uint8_t pages = uiPageCount(snapshot);
     if (page >= pages) {
         page = 0;
     }
     dirty = true;
     Serial.printf(
-        "OK active=%u recent=%u total=%u done=%u first=%d sprite=%d via=%s\n",
+        "OK active=%u recent=%u total=%u done=%u first=%d sprite=%d ui=%d via=%s\n",
         (unsigned)incoming.activeCount, (unsigned)incoming.recentCount,
         (unsigned)snapshot.sessionCount, (unsigned)snapshot.completedCount,
-        first ? 1 : 0, uiCanvasActive() ? 1 : 0, viaWifi ? "wifi" : "none"
+        first ? 1 : 0, uiCanvasActive() ? 1 : 0, incoming.hasUi ? 1 : 0,
+        viaWifi ? "wifi" : "none"
     );
 }
 
@@ -737,6 +842,8 @@ void setup() {
 
     netMutex = xSemaphoreCreateMutex();
     loadWifiSettings();
+    loadUiSettings();
+    initLeds();
     beginWifiStation();
     BaseType_t taskOk = xTaskCreatePinnedToCore(
         wifiClientTask, "wifi-client", 8192, nullptr, 1, nullptr, 0
@@ -844,7 +951,8 @@ void loop() {
                     const int8_t dir = deltaX < 0 ? 1 : -1;
                     const bool animated = uiSlideStart(
                         snapshot, page, currentWifiUiInfo(),
-                        currentServerUiInfo(), now, next, dir
+                        currentServerUiInfo(), now, next, dir,
+                        pulseDismissAt
                     );
                     screen = next;
                     lastPageSwitchAt = now;
@@ -862,14 +970,19 @@ void loop() {
             const uint32_t duration = now - touchStartAt;
             const int deltaX = (int)touchLastX - (int)touchStartX;
             const int absX = deltaX < 0 ? -deltaX : deltaX;
-            if (duration <= 700 && absX < SWIPE_MIN_PX && screen == 0 &&
-                (uint32_t)(now - lastTouchAt) >= TOUCH_DEBOUNCE_MS) {
-                lastTouchAt = now;
-                const uint8_t pages = uiPageCount(snapshot);
-                if (pages > 1) {
-                    page = (uint8_t)((page + 1) % pages);
-                    lastPageSwitchAt = now;
-                    dirty = true;
+            if (duration <= 700 && absX < SWIPE_MIN_PX) {
+                // Тап: приглушаем пульсацию уже показанных событий
+                // (новые события снова запускают анимацию).
+                pulseDismissAt = now;
+                dirty = true;
+                if (screen == 0 &&
+                    (uint32_t)(now - lastTouchAt) >= TOUCH_DEBOUNCE_MS) {
+                    lastTouchAt = now;
+                    const uint8_t pages = uiPageCount(snapshot);
+                    if (pages > 1) {
+                        page = (uint8_t)((page + 1) % pages);
+                        lastPageSwitchAt = now;
+                    }
                 }
             }
         }
@@ -886,12 +999,47 @@ void loop() {
         lastPageSwitchAt = now;
     }
 
-    if (!uiSlideActive() &&
-        (dirty || (uint32_t)(now - lastDrawAt) >= REDRAW_MS)) {
-        uiDraw(tft, snapshot, page, currentWifiUiInfo(), currentServerUiInfo(),
-               now, screen);
-        lastDrawAt = now;
-        dirty = false;
+    if (!uiSlideActive()) {
+        if (dirty || (uint32_t)(now - lastDrawAt) >= REDRAW_MS) {
+            uiDraw(tft, snapshot, page, currentWifiUiInfo(),
+                   currentServerUiInfo(), now, screen, pulseDismissAt);
+            lastDrawAt = now;
+            lastPulseAt = now;
+            dirty = false;
+        } else if (screen == 0 &&
+                   (uint32_t)(now - lastPulseAt) >= UI_PULSE_FRAME_MS &&
+                   uiPulseNeeded(snapshot, page, screen, now,
+                                 pulseDismissAt)) {
+            // Частичная перерисовка пульсирующих карточек (~14 кадров/с).
+            const uint32_t startedAt = millis();
+            uiPulseDraw(tft, snapshot, page, now, pulseDismissAt);
+            const uint32_t tookMs = millis() - startedAt;
+            lastPulseAt = now;
+            ++pulseLogFrames;
+            pulseLogMsSum += tookMs;
+            if (tookMs > pulseLogMsMax) {
+                pulseLogMsMax = tookMs;
+            }
+            if ((uint32_t)(millis() - pulseLogAt) >= PULSE_LOG_MS) {
+                Serial.printf(
+                    "PULSE frames=%lu avg=%lu max=%lu ms\n",
+                    (unsigned long)pulseLogFrames,
+                    (unsigned long)(pulseLogFrames > 0
+                        ? pulseLogMsSum / pulseLogFrames : 0),
+                    (unsigned long)pulseLogMsMax
+                );
+                pulseLogAt = millis();
+                pulseLogFrames = 0;
+                pulseLogMsSum = 0;
+                pulseLogMsMax = 0;
+            }
+        }
+    }
+
+    // Лента WS2812: индикация состояния (независимо от экрана и свайпов).
+    if ((uint32_t)(now - lastLedAt) >= LED_FRAME_MS) {
+        lastLedAt = now;
+        updateLeds(now);
     }
 
     if ((uint32_t)(now - lastAliveAt) >= ALIVE_INTERVAL_MS) {

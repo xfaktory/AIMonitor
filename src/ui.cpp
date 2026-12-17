@@ -31,6 +31,95 @@ constexpr uint16_t COLOR_DONE_BG = rgb565(17, 58, 41);
 constexpr uint16_t COLOR_DONE_BORDER = rgb565(36, 130, 78);
 constexpr uint16_t COLOR_PLAN = rgb565(250, 204, 21);
 constexpr uint16_t COLOR_ACT = rgb565(56, 189, 248);
+// NEEDS (агент ждёт действия пользователя) — оранжевый, отличим от жёлтого PLAN.
+constexpr uint16_t COLOR_NEEDS = rgb565(251, 146, 60);
+constexpr uint16_t COLOR_NEEDS_BG = rgb565(84, 46, 14);
+constexpr uint16_t COLOR_NEEDS_BORDER = rgb565(190, 110, 40);
+// «Горячие» оттенки для плавной пульсации фона и рамки карточки.
+constexpr uint16_t COLOR_NEEDS_BG_HI = rgb565(138, 80, 20);
+constexpr uint16_t COLOR_NEEDS_BORDER_HI = rgb565(251, 146, 60);
+constexpr uint16_t COLOR_DONE_BG_HI = rgb565(26, 92, 62);
+constexpr uint16_t COLOR_DONE_BORDER_HI = rgb565(58, 178, 108);
+constexpr uint16_t COLOR_ERROR_BG_HI = rgb565(92, 36, 44);
+constexpr uint16_t COLOR_ERROR_BORDER_HI = rgb565(216, 84, 92);
+
+// Линейное смешивание двух цветов RGB565 (t: 0 — a, 255 — b).
+uint16_t blend565(uint16_t a, uint16_t b, uint8_t t) {
+    if (t == 0) {
+        return a;
+    }
+    if (t == 255) {
+        return b;
+    }
+    const int ar = (a >> 11) & 0x1F;
+    const int ag = (a >> 5) & 0x3F;
+    const int ab = a & 0x1F;
+    const int br = (b >> 11) & 0x1F;
+    const int bg = (b >> 5) & 0x3F;
+    const int bb = b & 0x1F;
+    const int r = ar + ((br - ar) * (int)t) / 255;
+    const int g = ag + ((bg - ag) * (int)t) / 255;
+    const int bl = ab + ((bb - ab) * (int)t) / 255;
+    return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
+// Состояние пульсации карточки на экране.
+struct CardPulse {
+    uint8_t amplitude = 0;   // 0 — статична, 255 — пульсирует (100 %)
+    uint32_t clockMs = 0;    // фаза волны: каждая серия стартует с нуля
+    uint32_t periodMs = UI_PULSE_DONE_PERIOD_MS;
+};
+
+// Карточки пульсируют на 100 % только первые full_ms, затем статичны:
+// пониженная фаза (needsLevel / fadeLevel) — исключительно для ленты WS2812.
+// NEEDS дополнительно напоминает о себе: после полной фазы каждые
+// needsRemindMs — короткая серия из needsRemindWaves волн, пока ждёт ответа.
+// Тап (dismissAt) глушит уже показанные события; новые снова пульсируют.
+CardPulse cardPulseState(const SessionInfo& session, uint32_t nowMs,
+                         uint32_t dismissAt, const UiConfig& cfg) {
+    CardPulse pulse;
+    if (session.needs) {
+        pulse.periodMs = cfg.needsPeriodMs;
+        if (cfg.dismissNeeds && dismissAt != 0 && session.needsSince != 0 &&
+            (int32_t)(session.needsSince - dismissAt) <= 0) {
+            return pulse;
+        }
+        const uint32_t age =
+            session.needsSince != 0 ? nowMs - session.needsSince : 0;
+        if (age < cfg.needsFullMs) {
+            pulse.amplitude = 255;
+            pulse.clockMs = age;
+            return pulse;
+        }
+        if (cfg.needsRemindMs == 0) {
+            return pulse;  // напоминания выключены
+        }
+        const uint32_t remindAge = age - cfg.needsFullMs;
+        const uint32_t cycle = remindAge % cfg.needsRemindMs;
+        const uint32_t burstMs =
+            (uint32_t)cfg.needsRemindWaves * cfg.needsPeriodMs;
+        if (cycle < burstMs) {
+            pulse.amplitude = 255;
+            pulse.clockMs = cycle;
+        }
+        return pulse;
+    }
+    if (session.active) {
+        return pulse;
+    }
+    pulse.periodMs = cfg.donePeriodMs;
+    if (dismissAt != 0 && session.completedAt != 0 &&
+        (int32_t)(session.completedAt - dismissAt) <= 0) {
+        return pulse;
+    }
+    const uint32_t age =
+        session.completedAt != 0 ? nowMs - session.completedAt : 0;
+    if (age < cfg.pulseFullMs) {
+        pulse.amplitude = 255;
+        pulse.clockMs = age;
+    }
+    return pulse;
+}
 
 // Вертикальная компоновка 320x480: шапка 40 px, блок счётчиков до 94 px,
 // 4 карточки по 80 px с зазором 6 px (94..432), футер в две строки (442..476).
@@ -118,6 +207,27 @@ LGFX_Sprite* frontSprite = nullptr;
 bool canvasInitialized = false;
 bool canvasReady = false;
 bool altReady = false;
+
+// Маленький спрайт под частичную перерисовку пульсирующих карточек:
+// рисуем в него одну карточку и пушим полосу 320x80 на экран, не трогая
+// полноэкранные буферы (canvas/canvasAlt) и анимацию слайда.
+LGFX_Sprite cardSprite;
+bool cardSpriteInitialized = false;
+bool cardSpriteReady = false;
+
+bool ensureCardSprite() {
+    if (cardSpriteInitialized) {
+        return cardSpriteReady;
+    }
+    cardSpriteInitialized = true;
+    cardSprite.setColorDepth(16);
+    cardSprite.setPsram(true);
+    cardSpriteReady = cardSprite.createSprite(UI_SCREEN_W, CARD_H) != nullptr;
+    if (!cardSpriteReady) {
+        cardSprite.deleteSprite();
+    }
+    return cardSpriteReady;
+}
 
 // Полоса внутренней DMA-памяти для компоновки кадров слайда.
 alignas(4) uint16_t slideChunk[UI_SCREEN_W * SLIDE_CHUNK_ROWS];
@@ -251,10 +361,14 @@ String formatTokens(uint32_t tokens) {
 
 uint16_t statusColor(const SessionInfo& session) {
     // Цветовая схема:
+    //   NEEDS (ждёт пользователя) — оранжевый;
     //   активные Act  — голубой;
     //   активные Plan — жёлтый;
     //   завершённые/остановленные (DONE/IDLE/STOP) — зелёный;
     //   ошибка/отмена (ERROR/CANCEL) — красный.
+    if (session.needs) {
+        return COLOR_NEEDS;
+    }
     if (session.active) {
         if (session.mode == "plan") {
             return COLOR_PLAN;
@@ -268,6 +382,9 @@ uint16_t statusColor(const SessionInfo& session) {
 }
 
 const char* statusBadge(const SessionInfo& session) {
+    if (session.needs) {
+        return "NEEDS";
+    }
     if (session.active) {
         return session.live ? "LIVE" : "STALE";
     }
@@ -428,19 +545,42 @@ void drawServerIndicator(lgfx::LovyanGFX* gfx, const ServerUiInfo& server) {
     }
 }
 
-void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y) {
+void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y,
+              uint32_t nowMs, uint32_t dismissAt, const UiConfig& cfg) {
     const uint16_t accent = statusColor(session);
     uint16_t cardBackground = COLOR_CARD;
     uint16_t cardBorder = COLOR_BORDER;
-    if (!session.active) {
+    uint16_t backgroundHi = cardBackground;
+    uint16_t borderHi = cardBorder;
+    if (session.needs) {
+        cardBackground = COLOR_NEEDS_BG;
+        cardBorder = COLOR_NEEDS_BORDER;
+        backgroundHi = COLOR_NEEDS_BG_HI;
+        borderHi = COLOR_NEEDS_BORDER_HI;
+    } else if (!session.active) {
         if (session.status == "failed" || session.status == "cancelled") {
             cardBackground = COLOR_ERROR_BG;
             cardBorder = COLOR_ERROR_BORDER;
+            backgroundHi = COLOR_ERROR_BG_HI;
+            borderHi = COLOR_ERROR_BORDER_HI;
         } else {
             // Завершённые/остановленные задачи — с зелёным оттенком фона.
             cardBackground = COLOR_DONE_BG;
             cardBorder = COLOR_DONE_BORDER;
+            backgroundHi = COLOR_DONE_BG_HI;
+            borderHi = COLOR_DONE_BORDER_HI;
         }
+    }
+    // Плавная пульсация фона и рамки; nowMs == 0 — принудительно статичный кадр.
+    const CardPulse pulse = nowMs != 0
+        ? cardPulseState(session, nowMs, dismissAt, cfg)
+        : CardPulse();
+    if (pulse.amplitude > 0) {
+        const uint32_t level =
+            (uint32_t)uiPulseLevel(pulse.clockMs, pulse.periodMs) *
+            pulse.amplitude / 255;
+        cardBackground = blend565(cardBackground, backgroundHi, (uint8_t)level);
+        cardBorder = blend565(cardBorder, borderHi, (uint8_t)level);
     }
     gfx->fillRoundRect(CARD_X, y, CARD_W, CARD_H, 8, cardBackground);
     gfx->drawRoundRect(CARD_X, y, CARD_W, CARD_H, 8, cardBorder);
@@ -500,10 +640,19 @@ void drawCard(lgfx::LovyanGFX* gfx, const SessionInfo& session, int y) {
         }
     }
 
-    // Строка 4: время запроса или причина остановки.
+    // Строка 4: время запроса, ожидание пользователя или причина остановки.
     const String durationText = formatDuration(session.durationSec);
     useBody(gfx, accent);
-    if (session.active) {
+    if (session.needs) {
+        String summary = session.needsText;
+        if (summary.length() == 0) {
+            summary = "ждёт подтверждения";
+            if (session.durationSec >= 0.0f) {
+                summary += " · " + durationText;
+            }
+        }
+        gfx->drawString(clipText(gfx, summary, INNER_W).c_str(), LEFT, y + 58);
+    } else if (session.active) {
         gfx->drawString(durationText.c_str(), LEFT, y + 58);
     } else {
         String reason = session.reason.length() > 0
@@ -565,6 +714,21 @@ void readSession(JsonObject item, SessionInfo& session) {
     session.reason = reason;
     session.status = status;
     session.live = item["is_live"].as<bool>();
+    // NEEDS: агент ждёт действия пользователя. Сервер может прислать явный
+    // флаг needs_user/needs_text либо статус needs_user/needs_attention/waiting.
+    session.needs = item["needs_user"] | false;
+    const char* needsText = item["needs_text"] | "";
+    if (needsText[0] == '\0') {
+        needsText = item["waiting_text"] | "";
+    }
+    session.needsText = needsText;
+    if (!session.needs) {
+        if (!strcmp(status, "needs_user") || !strcmp(status, "needs_attention") ||
+            !strcmp(status, "waiting")) {
+            session.needs = true;
+        }
+    }
+    session.needsSince = 0;
     session.pid = item["pid"].as<int32_t>();
     float requestDuration = item["request_duration_seconds"] | -1.0f;
     if (requestDuration < 0.0f) {
@@ -655,9 +819,59 @@ void readGo(JsonObject source, GoStatsInfo& out) {
     }
 }
 
+uint32_t clampU32(uint32_t value, uint32_t low, uint32_t high) {
+    if (value < low) {
+        return low;
+    }
+    if (value > high) {
+        return high;
+    }
+    return value;
+}
+
+uint8_t clampPercent(int value) {
+    if (value < 0) {
+        return 0;
+    }
+    if (value > 100) {
+        return 100;
+    }
+    return (uint8_t)value;
+}
+
+bool parseHexColor(const char* text, uint32_t& out) {
+    if (text == nullptr) {
+        return false;
+    }
+    if (text[0] == '#') {
+        ++text;
+    }
+    if (strlen(text) != 6) {
+        return false;
+    }
+    uint32_t value = 0;
+    for (size_t i = 0; i < 6; ++i) {
+        const char c = text[i];
+        uint32_t digit;
+        if (c >= '0' && c <= '9') {
+            digit = (uint32_t)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            digit = (uint32_t)(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            digit = (uint32_t)(c - 'A' + 10);
+        } else {
+            return false;
+        }
+        value = (value << 4) | digit;
+    }
+    out = value;
+    return true;
+}
+
 }  // namespace
 
-bool parseSnapshot(const String& line, IncomingSnapshot& out) {
+bool parseSnapshot(const String& line, IncomingSnapshot& out,
+                   const UiConfig& baseUi) {
     JsonDocument doc;
     const DeserializationError error = deserializeJson(doc, line);
     if (error) {
@@ -691,6 +905,14 @@ bool parseSnapshot(const String& line, IncomingSnapshot& out) {
         readGo(go, out.go);
         out.hasGo = true;
     }
+    // Настройки индикации от сервера: разреженный блок "ui" поверх текущих.
+    out.ui = baseUi;
+    out.hasUi = false;
+    JsonObject ui = doc["ui"].as<JsonObject>();
+    if (!ui.isNull()) {
+        uiConfigPatchFromObject(ui, out.ui);
+        out.hasUi = true;
+    }
     return true;
 }
 
@@ -704,6 +926,8 @@ void copyPayload(SessionInfo& destination, const SessionInfo& source) {
     destination.status = source.status;
     destination.mode = source.mode;
     destination.reason = source.reason;
+    destination.needs = source.needs;
+    destination.needsText = source.needsText;
     destination.live = source.live;
     destination.pid = source.pid;
     destination.durationSec = source.durationSec;
@@ -753,12 +977,37 @@ int oldestInactiveIndex(const MonitorSnapshot& state) {
     return result;
 }
 
-bool shouldPrecede(const SessionInfo& left, const SessionInfo& right) {
-    if (left.active != right.active) {
-        // Остановленные (включая завершённые) — в начале списка.
-        return !left.active;
+// Приоритет групп: NEEDS (ждёт пользователя) → остановленные → активные.
+int sessionRank(const SessionInfo& session) {
+    if (session.needs) {
+        return 0;
     }
-    if (left.active) {
+    if (!session.active) {
+        return 1;
+    }
+    return 2;
+}
+
+bool shouldPrecede(const SessionInfo& left, const SessionInfo& right) {
+    const int leftRank = sessionRank(left);
+    const int rightRank = sessionRank(right);
+    if (leftRank != rightRank) {
+        return leftRank < rightRank;
+    }
+    if (leftRank == 0) {
+        // NEEDS: дольше ждущие — выше.
+        if (left.needsSince != right.needsSince) {
+            if (left.needsSince == 0) {
+                return false;
+            }
+            if (right.needsSince == 0) {
+                return true;
+            }
+            return (int32_t)(left.needsSince - right.needsSince) < 0;
+        }
+        return left.live && !right.live;
+    }
+    if (leftRank == 2) {
         return left.live && !right.live;
     }
     return left.completedAt > right.completedAt;
@@ -799,6 +1048,8 @@ void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
             }
         }
         SessionInfo& destination = state.sessions[index];
+        const bool wasNeeds = destination.needs;
+        const uint32_t wasNeedsSince = destination.needsSince;
         copyPayload(destination, source);
         destination.active = true;
         destination.seenActive = true;
@@ -806,6 +1057,19 @@ void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
         destination.reason = "";
         if (destination.status.length() == 0) {
             destination.status = "running";
+        }
+#if NEEDS_FROM_IDLE
+        if (!destination.needs && destination.status == "idle") {
+            destination.needs = true;
+        }
+#endif
+        if (destination.needs) {
+            destination.needsSince = wasNeeds ? wasNeedsSince : nowMs;
+            if (destination.needsSince == 0) {
+                destination.needsSince = nowMs;
+            }
+        } else {
+            destination.needsSince = 0;
         }
     }
 
@@ -828,11 +1092,15 @@ void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
             destination.active = false;
             destination.live = false;
             destination.completedAt = nowMs;
+            destination.needs = false;
+            destination.needsSince = 0;
             if (recentIndex >= 0) {
                 copyPayload(destination, incoming.recent[recentIndex]);
                 destination.active = false;
                 destination.live = false;
                 destination.completedAt = nowMs;
+                destination.needs = false;
+                destination.needsSince = 0;
             }
             if (destination.status.length() == 0) {
                 destination.status = "stopped";
@@ -845,6 +1113,8 @@ void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
             copyPayload(destination, incoming.recent[recentIndex]);
             destination.active = false;
             destination.live = false;
+            destination.needs = false;
+            destination.needsSince = 0;
             destination.completedAt = completedAt > 0 ? completedAt : nowMs;
             if (destination.status.length() == 0) {
                 destination.status = "stopped";
@@ -894,6 +1164,9 @@ void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
     state.port = incoming.port;
     if (incoming.hasGo) {
         state.go = incoming.go;
+    }
+    if (incoming.hasUi) {
+        state.ui = incoming.ui;
     }
     state.receivedAt = nowMs;
     state.valid = true;
@@ -1143,7 +1416,8 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
 // screen: 0 — карточки сессий, 1 — статистика OpenCode Go.
 void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                   uint8_t page, const WifiUiInfo& wifi,
-                  const ServerUiInfo& server, uint32_t nowMs, uint8_t screen) {
+                  const ServerUiInfo& server, uint32_t nowMs, uint8_t screen,
+                  uint32_t dismissAt) {
     gfx->fillScreen(COLOR_BG);
 
     drawTopBar(gfx, wifi, server);
@@ -1198,7 +1472,8 @@ void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                     break;
                 }
                 drawCard(gfx, snapshot.sessions[index],
-                         CARD_Y + slot * (CARD_H + CARD_GAP));
+                         CARD_Y + slot * (CARD_H + CARD_GAP),
+                         nowMs, dismissAt, snapshot.ui);
             }
         }
     }
@@ -1262,17 +1537,17 @@ void pushSlideFrame(LGFX_SC01Plus& tft, int32_t xIn) {
 
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
             uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
-            uint32_t nowMs, uint8_t screen) {
+            uint32_t nowMs, uint8_t screen, uint32_t dismissAt) {
     const bool spriteReady = ensureCanvas();
     if (!spriteReady) {
         renderScreen(static_cast<lgfx::LovyanGFX*>(&tft), snapshot, page, wifi,
-                     server, nowMs, screen);
+                     server, nowMs, screen, dismissAt);
         return;
     }
     // Буфер, в который рисуем, мог ещё читаться DMA предыдущего пуша.
     tft.waitDMA();
     renderScreen(static_cast<lgfx::LovyanGFX*>(drawSprite), snapshot, page, wifi,
-                 server, nowMs, screen);
+                 server, nowMs, screen, dismissAt);
     drawSprite->pushSprite(&tft, 0, 0);
     swapCanvases();
 }
@@ -1307,14 +1582,15 @@ bool uiSlideActive() {
 
 bool uiSlideStart(const MonitorSnapshot& snapshot, uint8_t page,
                   const WifiUiInfo& wifi, const ServerUiInfo& server,
-                  uint32_t nowMs, uint8_t screen, int8_t dir) {
+                  uint32_t nowMs, uint8_t screen, int8_t dir,
+                  uint32_t dismissAt) {
     if (slideActive || !ensureCanvas() || !altReady || !slideViewReady ||
         frontSprite == nullptr) {
         return false;
     }
     // Уходящий кадр уже лежит во frontSprite, целевой рисуем в свободный буфер.
     renderScreen(static_cast<lgfx::LovyanGFX*>(drawSprite), snapshot, page, wifi,
-                 server, nowMs, screen);
+                 server, nowMs, screen, dismissAt);
     slideIncoming = drawSprite;
     slideOutgoing = frontSprite;
     slideDir = dir < 0 ? -1 : 1;
@@ -1358,4 +1634,237 @@ bool uiSlideStep(LGFX_SC01Plus& tft, uint32_t nowMs) {
     pushSlideFrame(tft, xIn);
     ++slideFrames;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Настройки индикации ("ui") и анимация пульсации карточек.
+
+namespace {
+
+bool readPulseU32(JsonObject pulse, const char* key, uint32_t low,
+                  uint32_t high, uint32_t& target) {
+    if (pulse[key].isNull()) {
+        return false;
+    }
+    target = clampU32(pulse[key].as<uint32_t>(), low, high);
+    return true;
+}
+
+bool readPulsePercent(JsonObject pulse, const char* key, uint8_t& target) {
+    if (pulse[key].isNull()) {
+        return false;
+    }
+    target = clampPercent(pulse[key].as<int>());
+    return true;
+}
+
+void formatHexColor(uint32_t value, char* out, size_t size) {
+    snprintf(out, size, "#%06lX", (unsigned long)(value & 0xFFFFFFUL));
+}
+
+}  // namespace
+
+bool uiConfigPatchFromObject(JsonObject source, UiConfig& cfg) {
+    if (source.isNull()) {
+        return false;
+    }
+    bool touched = false;
+    JsonObject led = source["led"].as<JsonObject>();
+    if (!led.isNull()) {
+        touched = true;
+        if (!led["enabled"].isNull()) {
+            cfg.ledEnabled = led["enabled"].as<bool>();
+        }
+        if (!led["brightness"].isNull()) {
+            const uint32_t value =
+                clampU32(led["brightness"].as<uint32_t>(), 1, 255);
+            cfg.ledBrightness = (uint8_t)value;
+        }
+        if (!led["mode"].isNull()) {
+            const String mode = led["mode"] | "";
+            if (mode == "status" || mode == "sessions" || mode == "off") {
+                cfg.ledMode = mode;
+            }
+        }
+    }
+    JsonObject pulse = source["pulse"].as<JsonObject>();
+    if (!pulse.isNull()) {
+        touched = true;
+        readPulseU32(pulse, "full_ms", 1000, 600000, cfg.pulseFullMs);
+        readPulseU32(pulse, "fade_ms", 0, 3600000, cfg.pulseFadeMs);
+        readPulsePercent(pulse, "fade_level", cfg.pulseFadeLevel);
+        readPulseU32(pulse, "needs_full_ms", 0, 600000, cfg.needsFullMs);
+        readPulsePercent(pulse, "needs_level", cfg.needsLevel);
+        readPulseU32(pulse, "needs_period_ms", 200, 10000, cfg.needsPeriodMs);
+        readPulseU32(pulse, "done_period_ms", 200, 10000, cfg.donePeriodMs);
+        readPulseU32(pulse, "needs_remind_ms", 0, 600000, cfg.needsRemindMs);
+        if (!pulse["needs_remind_waves"].isNull()) {
+            cfg.needsRemindWaves = (uint8_t)clampU32(
+                pulse["needs_remind_waves"].as<uint32_t>(), 1, 10);
+        }
+        if (!pulse["dismiss_needs"].isNull()) {
+            cfg.dismissNeeds = pulse["dismiss_needs"].as<bool>();
+        }
+    }
+    JsonObject colors = source["colors"].as<JsonObject>();
+    if (!colors.isNull()) {
+        touched = true;
+        uint32_t color = 0;
+        if (!colors["work_a"].isNull() &&
+            parseHexColor(colors["work_a"] | "", color)) {
+            cfg.workA = color;
+        }
+        if (!colors["work_b"].isNull() &&
+            parseHexColor(colors["work_b"] | "", color)) {
+            cfg.workB = color;
+        }
+        if (!colors["needs"].isNull() &&
+            parseHexColor(colors["needs"] | "", color)) {
+            cfg.needsColor = color;
+        }
+        if (!colors["error"].isNull() &&
+            parseHexColor(colors["error"] | "", color)) {
+            cfg.errorColor = color;
+        }
+        if (!colors["done"].isNull() &&
+            parseHexColor(colors["done"] | "", color)) {
+            cfg.doneColor = color;
+        }
+    }
+    return touched;
+}
+
+void uiConfigWriteJson(JsonObject target, const UiConfig& cfg) {
+    JsonObject led = target["led"].to<JsonObject>();
+    led["enabled"] = cfg.ledEnabled;
+    led["brightness"] = cfg.ledBrightness;
+    led["mode"] = cfg.ledMode;
+    JsonObject pulse = target["pulse"].to<JsonObject>();
+    pulse["full_ms"] = cfg.pulseFullMs;
+    pulse["fade_ms"] = cfg.pulseFadeMs;
+    pulse["fade_level"] = cfg.pulseFadeLevel;
+    pulse["needs_full_ms"] = cfg.needsFullMs;
+    pulse["needs_level"] = cfg.needsLevel;
+    pulse["needs_period_ms"] = cfg.needsPeriodMs;
+    pulse["done_period_ms"] = cfg.donePeriodMs;
+    pulse["needs_remind_ms"] = cfg.needsRemindMs;
+    pulse["needs_remind_waves"] = cfg.needsRemindWaves;
+    pulse["dismiss_needs"] = cfg.dismissNeeds;
+    JsonObject colors = target["colors"].to<JsonObject>();
+    char buffer[8];
+    formatHexColor(cfg.workA, buffer, sizeof(buffer));
+    colors["work_a"] = String(buffer);
+    formatHexColor(cfg.workB, buffer, sizeof(buffer));
+    colors["work_b"] = String(buffer);
+    formatHexColor(cfg.needsColor, buffer, sizeof(buffer));
+    colors["needs"] = String(buffer);
+    formatHexColor(cfg.errorColor, buffer, sizeof(buffer));
+    colors["error"] = String(buffer);
+    formatHexColor(cfg.doneColor, buffer, sizeof(buffer));
+    colors["done"] = String(buffer);
+}
+
+String uiConfigToJson(const UiConfig& cfg) {
+    JsonDocument doc;
+    uiConfigWriteJson(doc.to<JsonObject>(), cfg);
+    String out;
+    serializeJson(doc, out);
+    return out;
+}
+
+bool uiConfigFromJson(const String& json, UiConfig& cfg) {
+    if (json.isEmpty()) {
+        return false;
+    }
+    JsonDocument doc;
+    if (deserializeJson(doc, json)) {
+        return false;
+    }
+    JsonObject obj = doc.as<JsonObject>();
+    if (obj.isNull()) {
+        return false;
+    }
+    return uiConfigPatchFromObject(obj, cfg);
+}
+
+bool uiConfigEquals(const UiConfig& a, const UiConfig& b) {
+    return a.ledEnabled == b.ledEnabled &&
+           a.ledBrightness == b.ledBrightness &&
+           a.ledMode == b.ledMode &&
+           a.pulseFullMs == b.pulseFullMs &&
+           a.pulseFadeMs == b.pulseFadeMs &&
+           a.pulseFadeLevel == b.pulseFadeLevel &&
+           a.needsFullMs == b.needsFullMs &&
+           a.needsLevel == b.needsLevel &&
+           a.needsPeriodMs == b.needsPeriodMs &&
+           a.donePeriodMs == b.donePeriodMs &&
+           a.needsRemindMs == b.needsRemindMs &&
+           a.needsRemindWaves == b.needsRemindWaves &&
+           a.dismissNeeds == b.dismissNeeds &&
+           a.workA == b.workA && a.workB == b.workB &&
+           a.needsColor == b.needsColor &&
+           a.errorColor == b.errorColor &&
+           a.doneColor == b.doneColor;
+}
+
+uint8_t uiPulseLevel(uint32_t nowMs, uint32_t periodMs) {
+    if (periodMs == 0) {
+        return 0;
+    }
+    // Полуволна синуса: 0 → 255 → 0, 32 шага на период (плавное «дыхание»).
+    static const uint8_t SINE8[32] = {
+        0, 2, 10, 21, 37, 57, 79, 103, 128, 152, 176, 198,
+        218, 234, 245, 253, 255, 253, 245, 234, 218, 198, 176, 152,
+        128, 103, 79, 57, 37, 21, 10, 2,
+    };
+    const uint32_t phase = nowMs % periodMs;
+    const uint32_t index = (phase * 32) / periodMs;
+    return SINE8[index & 31];
+}
+
+bool uiPulseNeeded(const MonitorSnapshot& snapshot, uint8_t page,
+                   uint8_t screen, uint32_t nowMs, uint32_t dismissAt) {
+    if (screen != 0 || !snapshot.valid || snapshot.sessionCount == 0) {
+        return false;
+    }
+    if (!ensureCardSprite()) {
+        return false;
+    }
+    const uint8_t first = page * UI_PAGE_SIZE;
+    for (uint8_t slot = 0; slot < UI_PAGE_SIZE; ++slot) {
+        const uint8_t index = first + slot;
+        if (index >= snapshot.sessionCount) {
+            break;
+        }
+        if (cardPulseState(snapshot.sessions[index], nowMs, dismissAt,
+                           snapshot.ui).amplitude > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void uiPulseDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
+                 uint8_t page, uint32_t nowMs, uint32_t dismissAt) {
+    if (!ensureCardSprite()) {
+        return;
+    }
+    const uint8_t first = page * UI_PAGE_SIZE;
+    for (uint8_t slot = 0; slot < UI_PAGE_SIZE; ++slot) {
+        const uint8_t index = first + slot;
+        if (index >= snapshot.sessionCount) {
+            break;
+        }
+        const SessionInfo& session = snapshot.sessions[index];
+        if (cardPulseState(session, nowMs, dismissAt, snapshot.ui).amplitude == 0) {
+            continue;
+        }
+        const int y = CARD_Y + slot * (CARD_H + CARD_GAP);
+        // Предыдущий пуш из этого спрайта мог ещё читаться DMA.
+        tft.waitDMA();
+        cardSprite.fillSprite(COLOR_BG);
+        drawCard(static_cast<lgfx::LovyanGFX*>(&cardSprite), session, 0,
+                 nowMs, dismissAt, snapshot.ui);
+        cardSprite.pushSprite(&tft, 0, y);
+    }
 }
