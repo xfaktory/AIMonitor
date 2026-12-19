@@ -28,7 +28,8 @@ except ImportError:
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_BAUD = 115200
 DEFAULT_INTERVAL = 2.0
-MAX_PAYLOAD_BYTES = 20000
+# Согласовано с MAX_LINE_BYTES прошивки (32768) — запас под блок "git".
+MAX_PAYLOAD_BYTES = 32000
 
 
 def settings_path() -> Path:

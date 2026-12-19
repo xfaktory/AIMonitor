@@ -9,6 +9,13 @@
 #define UI_MAX_RECENT 8
 #define UI_MAX_SUPERSEDED 8
 #define UI_MAX_GO_MODELS 6
+#define UI_MAX_GIT_REPOS 5
+#define UI_MAX_GIT_ROWS 20
+#define UI_MAX_GIT_LANES 6
+#define UI_MAX_GIT_SEGMENTS 8
+#define GIT_FLAG_MERGE 1
+#define GIT_FLAG_HEAD 2
+#define GIT_FLAG_DAY 4
 #define UI_PAGE_SIZE 4
 #define UI_SCREEN_W 320
 #define UI_SCREEN_H 480
@@ -104,6 +111,44 @@ struct GoStatsInfo {
     GoModelInfo models[UI_MAX_GO_MODELS];
 };
 
+// Дерево веток git из необязательного блока "git" TCP-снимка.
+// Сегмент графа в полосе строки: координаты в полу-дорожках (lane * 2),
+// по Y: 0 — верх строки, 1 — центр (узел), 2 — низ строки.
+struct GitSegmentInfo {
+    uint8_t xa = 0;
+    uint8_t ya = 0;
+    uint8_t xb = 0;
+    uint8_t yb = 2;
+    int8_t color = -1;
+};
+
+struct GitCommitInfo {
+    String hash;     // короткий хэш
+    String subject;  // тема коммита (уже обрезана сервером)
+    String day;      // подпись дня для строки с флагом GIT_FLAG_DAY
+    String branch;   // метка ветки/HEAD для tip-коммитов
+    uint8_t lane = 0;
+    int8_t color = -1;  // индекс палитры веток (-1 — цвет по умолчанию)
+    uint8_t flags = 0;  // GIT_FLAG_MERGE | GIT_FLAG_HEAD | GIT_FLAG_DAY
+    uint8_t segCount = 0;
+    GitSegmentInfo segs[UI_MAX_GIT_SEGMENTS];
+};
+
+struct GitRepoInfo {
+    String name;
+    String error;
+    uint32_t total = 0;
+    uint8_t shown = 0;
+    uint8_t laneCount = 1;
+    uint8_t rowCount = 0;
+    GitCommitInfo rows[UI_MAX_GIT_ROWS];
+};
+
+struct GitInfo {
+    uint8_t repoCount = 0;
+    GitRepoInfo repos[UI_MAX_GIT_REPOS];
+};
+
 // Настройки индикации: приходят от сервера в необязательном блоке "ui"
 // снимка (разреженно — только изменённые ключи), хранятся в NVS.
 struct UiConfig {
@@ -146,6 +191,9 @@ struct IncomingSnapshot {
     String superseded[UI_MAX_SUPERSEDED];
     bool hasGo = false;
     GoStatsInfo go;
+    // Блок "git": деревья веток репозиториев (до 5 экранов).
+    bool hasGit = false;
+    GitInfo git;
     // Блок "ui": итоговая конфигурация после наложения на текущую.
     bool hasUi = false;
     UiConfig ui;
@@ -164,6 +212,7 @@ struct MonitorSnapshot {
     uint8_t sessionCount = 0;
     SessionInfo sessions[UI_MAX_SESSIONS];
     GoStatsInfo go;
+    GitInfo git;
     UiConfig ui;
 };
 
@@ -211,8 +260,22 @@ bool parseSnapshot(const String& line, IncomingSnapshot& out,
 void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
                    uint32_t nowMs);
 
+// Сбрасывает состояние снимка на месте (без временного MonitorSnapshot ~10 КБ
+// на стеке задачи). Используется при таймауте связи.
+void uiResetSnapshot(MonitorSnapshot& snapshot);
+
 // Возвращает количество страниц карточек (минимум 1).
 uint8_t uiPageCount(const MonitorSnapshot& snapshot);
+
+// Количество экранов: 0 — сессии, 1 — статистика Go, 2.. — репозитории git.
+uint8_t uiScreenCount(const MonitorSnapshot& snapshot);
+
+// Построчная прокрутка экрана git: end-индекс (не включая) окна строк,
+// начинающегося со start и помещающегося на экран.
+uint8_t uiGitWindowEnd(const GitRepoInfo& repo, uint8_t start);
+
+// Максимальный индекс первой строки окна (построчная прокрутка свайпом).
+uint8_t uiGitMaxScroll(const GitRepoInfo& repo);
 
 // true, если полноэкранный буфер создан в PSRAM (диагностика).
 bool uiCanvasActive();

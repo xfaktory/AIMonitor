@@ -31,6 +31,17 @@ constexpr uint16_t COLOR_DONE_BG = rgb565(17, 58, 41);
 constexpr uint16_t COLOR_DONE_BORDER = rgb565(36, 130, 78);
 constexpr uint16_t COLOR_PLAN = rgb565(250, 204, 21);
 constexpr uint16_t COLOR_ACT = rgb565(56, 189, 248);
+
+// Палитра веток git — совпадает с cline_monitor/git_tree/config.py (GIT_PALETTE_RGB).
+constexpr uint16_t GIT_PALETTE[10] = {
+    rgb565(0x25, 0x63, 0xEB), rgb565(0xD9, 0x77, 0x06),
+    rgb565(0x05, 0x96, 0x69), rgb565(0xDB, 0x27, 0x77),
+    rgb565(0x7C, 0x3A, 0xED), rgb565(0x08, 0x91, 0xB2),
+    rgb565(0xDC, 0x26, 0x26), rgb565(0x65, 0xA3, 0x0D),
+    rgb565(0xC0, 0x26, 0xD3), rgb565(0x0D, 0x94, 0x88),
+};
+constexpr uint16_t COLOR_GIT_DEFAULT = rgb565(0x64, 0x74, 0x8B);
+constexpr uint16_t COLOR_DAY_HEADER = rgb565(17, 27, 48);
 // NEEDS (агент ждёт действия пользователя) — оранжевый, отличим от жёлтого PLAN.
 constexpr uint16_t COLOR_NEEDS = rgb565(251, 146, 60);
 constexpr uint16_t COLOR_NEEDS_BG = rgb565(84, 46, 14);
@@ -819,6 +830,138 @@ void readGo(JsonObject source, GoStatsInfo& out) {
     }
 }
 
+void clearGitCommit(GitCommitInfo& commit) {
+    commit.hash = "";
+    commit.subject = "";
+    commit.day = "";
+    commit.branch = "";
+    commit.lane = 0;
+    commit.color = -1;
+    commit.flags = 0;
+    commit.segCount = 0;
+}
+
+void clearGitRepo(GitRepoInfo& repo) {
+    repo.name = "";
+    repo.error = "";
+    repo.total = 0;
+    repo.shown = 0;
+    repo.laneCount = 1;
+    for (uint8_t i = 0; i < repo.rowCount; ++i) {
+        clearGitCommit(repo.rows[i]);
+    }
+    repo.rowCount = 0;
+}
+
+void readGitCommit(JsonObject item, GitCommitInfo& commit) {
+    // Очистка на месте: временный GitCommitInfo тоже не создаём.
+    commit.hash = item["h"] | "";
+    commit.subject = item["s"] | "";
+    commit.day = item["d"] | "";
+    commit.branch = item["b"] | "";
+    int lane = item["l"] | 0;
+    if (lane < 0) {
+        lane = 0;
+    }
+    if (lane >= UI_MAX_GIT_LANES) {
+        lane = UI_MAX_GIT_LANES - 1;
+    }
+    commit.lane = (uint8_t)lane;
+    commit.color = (int8_t)(item["c"] | -1);
+    commit.flags = (uint8_t)(item["f"] | 0);
+    // Сегменты графа строки: плоский массив по 5 чисел
+    // [xa, ya, xb, yb, color] в полу-дорожках.
+    commit.segCount = 0;
+    JsonArray graph = item["g"].as<JsonArray>();
+    if (!graph.isNull()) {
+        int values[5] = {0, 0, 0, 0, -1};
+        uint8_t slot = 0;
+        for (JsonVariant value : graph) {
+            values[slot] = value.as<int>();
+            ++slot;
+            if (slot < 5) {
+                continue;
+            }
+            slot = 0;
+            if (commit.segCount >= UI_MAX_GIT_SEGMENTS) {
+                continue;
+            }
+            const int maxHalf = (UI_MAX_GIT_LANES - 1) * 2;
+            GitSegmentInfo& seg = commit.segs[commit.segCount++];
+            int xa = values[0];
+            int xb = values[2];
+            if (xa < 0) xa = 0;
+            if (xa > maxHalf) xa = maxHalf;
+            if (xb < 0) xb = 0;
+            if (xb > maxHalf) xb = maxHalf;
+            seg.xa = (uint8_t)xa;
+            seg.ya = (uint8_t)(values[1] == 0 ? 0 : 1);
+            seg.xb = (uint8_t)xb;
+            seg.yb = (uint8_t)(values[3] >= 2 ? 2 : 1);
+            int color = values[4];
+            if (color < -1) color = -1;
+            if (color > 9) color = 9;
+            seg.color = (int8_t)color;
+        }
+    }
+}
+
+void clearGitInfo(GitInfo& git) {
+    for (uint8_t i = 0; i < git.repoCount; ++i) {
+        clearGitRepo(git.repos[i]);
+    }
+    git.repoCount = 0;
+}
+
+void readGit(JsonObject source, GitInfo& out) {
+    // Очищаем прежние данные на месте: GitInfo занимает ~10 КБ, поэтому
+    // присваивание out = GitInfo() переполнило бы стек задачи (8 КБ).
+    clearGitInfo(out);
+    JsonArray repos = source["repos"].as<JsonArray>();
+    if (repos.isNull()) {
+        return;
+    }
+    for (JsonObject repoJson : repos) {
+        if (out.repoCount >= UI_MAX_GIT_REPOS) {
+            break;
+        }
+        GitRepoInfo& repo = out.repos[out.repoCount];
+        const uint8_t staleRows = repo.rowCount;
+        repo.name = repoJson["name"] | "";
+        if (repo.name.isEmpty()) {
+            repo.name = String("repo ") + String((unsigned)(out.repoCount + 1));
+        }
+        repo.error = repoJson["error"] | "";
+        repo.total = repoJson["total"] | (uint32_t)0;
+        int lanes = repoJson["lanes"] | 1;
+        if (lanes < 1) {
+            lanes = 1;
+        }
+        if (lanes > UI_MAX_GIT_LANES) {
+            lanes = UI_MAX_GIT_LANES;
+        }
+        repo.laneCount = (uint8_t)lanes;
+        repo.rowCount = 0;
+        JsonArray rows = repoJson["rows"].as<JsonArray>();
+        if (!rows.isNull()) {
+            for (JsonObject row : rows) {
+                if (repo.rowCount >= UI_MAX_GIT_ROWS) {
+                    break;
+                }
+                readGitCommit(row, repo.rows[repo.rowCount]);
+                if (repo.rows[repo.rowCount].hash.length() > 0) {
+                    ++repo.rowCount;
+                }
+            }
+        }
+        for (uint8_t i = repo.rowCount; i < staleRows; ++i) {
+            clearGitCommit(repo.rows[i]);
+        }
+        repo.shown = repo.rowCount;
+        ++out.repoCount;
+    }
+}
+
 uint32_t clampU32(uint32_t value, uint32_t low, uint32_t high) {
     if (value < low) {
         return low;
@@ -904,6 +1047,16 @@ bool parseSnapshot(const String& line, IncomingSnapshot& out,
     if (!go.isNull()) {
         readGo(go, out.go);
         out.hasGo = true;
+    }
+    // Деревья веток git: отсутствие блока очищает экраны репозиториев.
+    // readGit очищает прежние данные на месте (без временного GitInfo).
+    out.hasGit = false;
+    JsonObject git = doc["git"].as<JsonObject>();
+    if (!git.isNull()) {
+        readGit(git, out.git);
+        out.hasGit = true;
+    } else {
+        clearGitInfo(out.git);
     }
     // Настройки индикации от сервера: разреженный блок "ui" поверх текущих.
     out.ui = baseUi;
@@ -1165,6 +1318,9 @@ void mergeSnapshot(MonitorSnapshot& state, const IncomingSnapshot& incoming,
     if (incoming.hasGo) {
         state.go = incoming.go;
     }
+    // Блок "git" заменяет деревья целиком: снятые в настройках репозитории
+    // исчезают вместе с экранами.
+    state.git = incoming.git;
     if (incoming.hasUi) {
         state.ui = incoming.ui;
     }
@@ -1178,6 +1334,83 @@ uint8_t uiPageCount(const MonitorSnapshot& snapshot) {
         return 1;
     }
     return (snapshot.sessionCount + UI_PAGE_SIZE - 1) / UI_PAGE_SIZE;
+}
+
+uint8_t uiScreenCount(const MonitorSnapshot& snapshot) {
+    uint8_t count = (uint8_t)(2 + snapshot.git.repoCount);
+    const uint8_t limit = (uint8_t)(2 + UI_MAX_GIT_REPOS);
+    return count > limit ? limit : count;
+}
+
+namespace {
+
+constexpr int GIT_DAY_H = 22;
+constexpr int GIT_ROW_H = 38;
+constexpr int GIT_AREA_TOP = 92;
+constexpr int GIT_AREA_BOTTOM = 432;
+constexpr int GIT_MAX_VISIBLE_ROWS = 8;
+constexpr int GIT_LANE_STEP = 14;
+constexpr int GIT_GRAPH_X = 18;
+
+// Конец окна строк, начинающегося со start: сколько строк помещается на
+// экран по высоте (день-заголовок 22 px, строка коммита 38 px) и не больше
+// GIT_MAX_VISIBLE_ROWS. Первая строка окна включается всегда.
+uint8_t gitWindowEnd(const GitRepoInfo& repo, uint8_t start) {
+    if (start >= repo.rowCount) {
+        return repo.rowCount;
+    }
+    int used = 0;
+    int rows = 0;
+    uint8_t index = start;
+    while (index < repo.rowCount) {
+        const GitCommitInfo& row = repo.rows[index];
+        const int height = GIT_ROW_H +
+            ((row.flags & GIT_FLAG_DAY) ? GIT_DAY_H : 0);
+        if (rows > 0 &&
+            (used + height > GIT_AREA_BOTTOM - GIT_AREA_TOP ||
+             rows >= GIT_MAX_VISIBLE_ROWS)) {
+            break;
+        }
+        used += height;
+        ++index;
+        ++rows;
+    }
+    return index;
+}
+
+}  // namespace
+
+uint8_t uiGitWindowEnd(const GitRepoInfo& repo, uint8_t start) {
+    return gitWindowEnd(repo, start);
+}
+
+uint8_t uiGitMaxScroll(const GitRepoInfo& repo) {
+    if (repo.rowCount <= 1) {
+        return 0;
+    }
+    for (uint8_t start = 0; start + 1 < repo.rowCount; ++start) {
+        if (gitWindowEnd(repo, start) >= repo.rowCount) {
+            return start;
+        }
+    }
+    return (uint8_t)(repo.rowCount - 1);
+}
+
+void uiResetSnapshot(MonitorSnapshot& snapshot) {
+    snapshot.valid = false;
+    snapshot.timedOut = false;
+    snapshot.viaWifi = false;
+    snapshot.count = 0;
+    snapshot.liveCount = 0;
+    snapshot.completedCount = 0;
+    snapshot.port = 0;
+    snapshot.receivedAt = 0;
+    snapshot.sessionCount = 0;
+    snapshot.go = GoStatsInfo();
+    // GitInfo очищаем на месте: временный GitInfo (~10 КБ) не помещается
+    // на стек задачи loopTask (8 КБ) и переполняет его.
+    clearGitInfo(snapshot.git);
+    snapshot.ui = UiConfig();
 }
 
 bool uiCanvasActive() {
@@ -1221,7 +1454,9 @@ void drawFooter(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     gfx->drawString(ageText.c_str(), 12, FOOTER_Y);
 
     useBody(gfx, COLOR_MUTED);
-    const String screenText = "экран " + String(screen + 1) + "/2";
+    const uint8_t screens = uiScreenCount(snapshot);
+    const String screenText =
+        "экран " + String(screen + 1) + "/" + String(screens);
     const int screenW = gfx->textWidth(screenText.c_str());
     gfx->drawString(screenText.c_str(), UI_SCREEN_W - 12 - screenW, FOOTER_Y);
     if (screen == 0 && pages > 1) {
@@ -1231,6 +1466,19 @@ void drawFooter(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
         const int pageW = gfx->textWidth(pageText.c_str());
         gfx->drawString(pageText.c_str(), UI_SCREEN_W - 12 - pageW,
                         FOOTER_Y + FOOTER_LINE_H);
+    } else if (screen >= 2 && screen - 2 < snapshot.git.repoCount) {
+        const GitRepoInfo& repo = snapshot.git.repos[screen - 2];
+        const uint8_t end = uiGitWindowEnd(repo, page);
+        gfx->drawString(end < repo.rowCount ? "тап" : "свайп", 12,
+                        FOOTER_Y + FOOTER_LINE_H);
+        if (repo.rowCount > 0) {
+            const String pageText = String((unsigned)(page + 1)) + "-" +
+                                    String((unsigned)end) + " из " +
+                                    String((unsigned long)repo.rowCount);
+            const int pageW = gfx->textWidth(pageText.c_str());
+            gfx->drawString(pageText.c_str(), UI_SCREEN_W - 12 - pageW,
+                            FOOTER_Y + FOOTER_LINE_H);
+        }
     } else {
         gfx->drawString("свайп", 12, FOOTER_Y + FOOTER_LINE_H);
     }
@@ -1412,8 +1660,151 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     (void)nowMs;
 }
 
+// Экран дерева веток git одного репозитория (screen >= 2).
+// page — индекс первой строки окна (построчная прокрутка свайпом).
+void drawGitScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
+                   uint8_t repoIndex, uint8_t page, uint32_t nowMs) {
+    if (repoIndex >= snapshot.git.repoCount) {
+        drawCentered(gfx, "GIT", 165, COLOR_ACCENT, titleFont());
+        drawCentered(gfx, "Репозиторий не настроен", 205, COLOR_TEXT,
+                     titleFont());
+        (void)page;
+        (void)nowMs;
+        return;
+    }
+    const GitRepoInfo& repo = snapshot.git.repos[repoIndex];
+
+    useFont(gfx, titleFont(), COLOR_ACCENT);
+    gfx->drawString(clipText(gfx, repo.name, UI_SCREEN_W - 24).c_str(), 12, 44);
+
+    if (repo.error.length() > 0) {
+        useBody(gfx, COLOR_MUTED);
+        gfx->drawString("дерево git недоступно", 12, 72);
+        useBody(gfx, COLOR_ERROR);
+        String error = repo.error;
+        if (error.length() > 140) {
+            error = error.substring(0, 139) + "…";
+        }
+        gfx->drawString(clipText(gfx, error, UI_SCREEN_W - 24).c_str(), 12, 104);
+        drawCentered(gfx, "проверьте путь на ПК", 260, COLOR_MUTED);
+        (void)page;
+        (void)nowMs;
+        return;
+    }
+
+    useBody(gfx, COLOR_MUTED);
+    String subtitle = "дерево git · 14 дней";
+    if (repo.total > 0) {
+        subtitle += " · " + String((unsigned)repo.shown) + " из " +
+                    String((unsigned long)repo.total);
+    }
+    gfx->drawString(clipText(gfx, subtitle, UI_SCREEN_W - 24).c_str(), 12, 72);
+
+    if (repo.rowCount == 0) {
+        drawCentered(gfx, "За 14 дней коммитов нет", 220, COLOR_TEXT,
+                     titleFont());
+        (void)page;
+        (void)nowMs;
+        return;
+    }
+
+    uint8_t start = page;
+    const uint8_t maxScroll = uiGitMaxScroll(repo);
+    if (start > maxScroll) {
+        start = maxScroll;
+    }
+    const uint8_t end = gitWindowEnd(repo, start);
+
+    const int laneStep = GIT_LANE_STEP;
+    const int graphX = GIT_GRAPH_X;
+    int textX = graphX + (int)repo.laneCount * laneStep + 8;
+    if (textX > 120) {
+        textX = 120;
+    }
+    // Продолжение линий предыдущей строки сквозь заголовок дня.
+    uint8_t carryCount = 0;
+    uint8_t carryX[UI_MAX_GIT_SEGMENTS * 2] = {0};
+    int8_t carryColor[UI_MAX_GIT_SEGMENTS * 2] = {-1};
+
+    int y = GIT_AREA_TOP;
+    for (uint8_t i = start; i < end; ++i) {
+        const GitCommitInfo& row = repo.rows[i];
+        if (row.flags & GIT_FLAG_DAY) {
+            gfx->fillRect(0, y, UI_SCREEN_W, GIT_DAY_H, COLOR_DAY_HEADER);
+            for (uint8_t s = 0; s < carryCount; ++s) {
+                const uint16_t c =
+                    (carryColor[s] >= 0 && carryColor[s] < 10)
+                        ? GIT_PALETTE[(uint8_t)carryColor[s]]
+                        : COLOR_GIT_DEFAULT;
+                const int x = graphX + ((int)carryX[s] * laneStep) / 2;
+                gfx->fillRect(x - 1, y, 2, GIT_DAY_H, c);
+            }
+            useBody(gfx, COLOR_ACCENT);
+            gfx->drawString(
+                clipText(gfx, row.day, UI_SCREEN_W - 24).c_str(), 12, y + 2);
+            y += GIT_DAY_H;
+        }
+        if (((i - start) % 2) == 1) {
+            gfx->fillRect(0, y, UI_SCREEN_W, GIT_ROW_H, COLOR_DETAILS);
+        }
+        // Сегменты графа строки: связи с родителями (слияния и ветвления)
+        // и продолжения линий сквозь строку.
+        carryCount = 0;
+        for (uint8_t s = 0; s < row.segCount; ++s) {
+            const GitSegmentInfo& seg = row.segs[s];
+            const uint16_t c = (seg.color >= 0 && seg.color < 10)
+                ? GIT_PALETTE[(uint8_t)seg.color]
+                : COLOR_GIT_DEFAULT;
+            const int xs = graphX + ((int)seg.xa * laneStep) / 2;
+            const int xe = graphX + ((int)seg.xb * laneStep) / 2;
+            const int ys = y + (seg.ya == 0 ? 0 : GIT_ROW_H / 2);
+            const int ye = y + (seg.yb == 2 ? GIT_ROW_H : GIT_ROW_H / 2);
+            if (xs == xe) {
+                gfx->fillRect(xs - 1, ys, 2, ye - ys, c);
+            } else {
+                gfx->drawWideLine(xs, ys, xe, ye, 1.0f, c);
+            }
+            if (seg.yb == 2 && carryCount < UI_MAX_GIT_SEGMENTS * 2) {
+                carryX[carryCount] = seg.xb;
+                carryColor[carryCount] = seg.color;
+                ++carryCount;
+            }
+        }
+        const uint16_t color = (row.color >= 0 && row.color < 10)
+            ? GIT_PALETTE[(uint8_t)row.color]
+            : COLOR_GIT_DEFAULT;
+        const int cy = y + GIT_ROW_H / 2;
+        const int x = graphX + (int)row.lane * laneStep;
+        if (row.flags & GIT_FLAG_HEAD) {
+            gfx->drawCircle(x, cy, (row.flags & GIT_FLAG_MERGE) ? 8 : 7,
+                            COLOR_TEXT);
+        }
+        if (row.flags & GIT_FLAG_MERGE) {
+            gfx->fillTriangle(x, cy - 5, x + 5, cy, x, cy + 5, color);
+            gfx->fillTriangle(x, cy - 5, x - 5, cy, x, cy + 5, color);
+        } else {
+            gfx->fillCircle(x, cy, 4, color);
+        }
+        useBody(gfx, COLOR_MUTED);
+        gfx->drawString(row.hash.c_str(), textX, y + 1);
+        if (row.branch.length() > 0) {
+            useBody(gfx, COLOR_ACCENT);
+            const String label = clipText(gfx, row.branch, 78);
+            gfx->drawString(
+                label.c_str(),
+                UI_SCREEN_W - 12 - gfx->textWidth(label.c_str()), y + 1);
+        }
+        useBody(gfx, COLOR_TEXT);
+        gfx->drawString(
+            clipText(gfx, row.subject, UI_SCREEN_W - 12 - textX).c_str(),
+            textX, y + 19);
+        y += GIT_ROW_H;
+    }
+    (void)nowMs;
+}
+
 // Полный кадр экрана в gfx (спрайт или дисплей напрямую).
-// screen: 0 — карточки сессий, 1 — статистика OpenCode Go.
+// screen: 0 — карточки сессий, 1 — статистика OpenCode Go, 2.. — git.
 void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                   uint8_t page, const WifiUiInfo& wifi,
                   const ServerUiInfo& server, uint32_t nowMs, uint8_t screen,
@@ -1423,12 +1814,21 @@ void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     drawTopBar(gfx, wifi, server);
 
     const uint8_t pages = uiPageCount(snapshot);
+    if (screen == 1) {
+        drawGoScreen(gfx, snapshot, nowMs);
+        drawFooter(gfx, snapshot, page, pages, screen, nowMs);
+        return;
+    }
+    if (screen >= 2) {
+        // page — первая строка окна текущего репозитория (gitScroll).
+        drawGitScreen(gfx, snapshot, (uint8_t)(screen - 2), page, nowMs);
+        drawFooter(gfx, snapshot, page, pages, screen, nowMs);
+        return;
+    }
     if (page >= pages) {
         page = 0;
     }
-    if (screen == 1) {
-        drawGoScreen(gfx, snapshot, nowMs);
-    } else {
+    {
         // Counts -------------------------------------------------------
         char countText[16];
         snprintf(countText, sizeof(countText), "%lu",

@@ -27,7 +27,7 @@
 
 namespace {
 
-constexpr size_t MAX_LINE_BYTES = 24576;
+constexpr size_t MAX_LINE_BYTES = 32768;
 constexpr uint32_t ALIVE_INTERVAL_MS = 10000;
 constexpr uint32_t REDRAW_MS = 1000;
 constexpr uint32_t AUTO_PAGE_MS = 5000;
@@ -70,7 +70,8 @@ bool wifiHardwareReady = false;
 uint32_t lastWifiRetryAt = 0;
 
 uint8_t page = 0;
-uint8_t screen = 0;  // 0 — сессии, 1 — статистика OpenCode Go
+uint8_t screen = 0;  // 0 — сессии, 1 — статистика OpenCode Go, 2.. — git
+uint8_t gitScroll = 0;  // первая видимая строка текущего репозитория git
 uint32_t lastAliveAt = 0;
 uint32_t lastDrawAt = 0;
 uint32_t lastPageSwitchAt = 0;
@@ -723,12 +724,27 @@ void processSnapshotLine(const String& line, bool viaWifi) {
     if (page >= pages) {
         page = 0;
     }
+    const uint8_t screens = uiScreenCount(snapshot);
+    if (screen >= screens) {
+        screen = 0;
+        gitScroll = 0;
+    } else if (screen >= 2) {
+        const uint8_t repoIndex = (uint8_t)(screen - 2);
+        if (repoIndex < snapshot.git.repoCount) {
+            const uint8_t maxScroll =
+                uiGitMaxScroll(snapshot.git.repos[repoIndex]);
+            if (gitScroll > maxScroll) {
+                gitScroll = maxScroll;
+            }
+        }
+    }
     dirty = true;
     Serial.printf(
-        "OK active=%u recent=%u total=%u done=%u first=%d sprite=%d ui=%d via=%s\n",
+        "OK active=%u recent=%u total=%u done=%u first=%d sprite=%d ui=%d git=%u via=%s\n",
         (unsigned)incoming.activeCount, (unsigned)incoming.recentCount,
         (unsigned)snapshot.sessionCount, (unsigned)snapshot.completedCount,
         first ? 1 : 0, uiCanvasActive() ? 1 : 0, incoming.hasUi ? 1 : 0,
+        (unsigned)snapshot.git.repoCount,
         viaWifi ? "wifi" : "none"
     );
 }
@@ -877,6 +893,10 @@ void loop() {
     uint32_t now = millis();
     feedStream(Serial);
     feedStream(Serial0);
+    // Снимок мог прийти по USB прямо в feedStream: receivedAt = millis()
+    // окажется больше прежнего now, и проверка таймаута ниже ушла бы
+    // в беззнаковое переполнение (мгновенный CLEAR timeout).
+    now = millis();
 
     if (pendingWifiLineReady && takeNet(200)) {
         String line = pendingWifiLine;
@@ -903,10 +923,14 @@ void loop() {
 
     if (snapshot.valid &&
         (uint32_t)(now - snapshot.receivedAt) >= SNAPSHOT_TIMEOUT_MS) {
-        snapshot = MonitorSnapshot();
+        uiResetSnapshot(snapshot);
         snapshot.timedOut = true;
         incomingLine = "";
         page = 0;
+        gitScroll = 0;
+        if (screen >= 2) {
+            screen = 0;
+        }
         dirty = true;
         Serial.println("CLEAR timeout");
     }
@@ -942,19 +966,48 @@ void loop() {
             const int deltaY = (int)touchY - (int)touchStartY;
             const int absX = deltaX < 0 ? -deltaX : deltaX;
             const int absY = deltaY < 0 ? -deltaY : deltaY;
-            if (absX >= SWIPE_MIN_PX && absX > absY + 10) {
+            if (absY >= SWIPE_MIN_PX && absY > absX + 10) {
+                // Вертикальный свайп на экране репозитория — построчная
+                // прокрутка списка строк (вверх — к более новым, вниз — к старым).
+                if (screen >= 2 && screen - 2 < snapshot.git.repoCount) {
+                    touchHandled = true;
+                    const GitRepoInfo& repo = snapshot.git.repos[screen - 2];
+                    const uint8_t maxScroll = uiGitMaxScroll(repo);
+                    if (deltaY < 0) {
+                        if (gitScroll < maxScroll) {
+                            ++gitScroll;
+                        }
+                    } else if (gitScroll > 0) {
+                        --gitScroll;
+                    }
+                    lastPageSwitchAt = now;
+                    dirty = true;
+                }
+            } else if (absX >= SWIPE_MIN_PX && absX > absY + 10) {
                 touchHandled = true;
                 if (!uiSlideActive()) {
-                    // Два экрана: свайп в любую сторону переключает 1 <-> 2,
-                    // направление плавного перехода следует за пальцем.
-                    const uint8_t next = (uint8_t)((screen + 1) % 2);
+                    // Экраны: сессии (0), статистика Go (1), репозитории git (2..).
+                    // При двух экранах свайп в любую сторону переключает их;
+                    // при большем числе направление следует за пальцем.
+                    const uint8_t screens = uiScreenCount(snapshot);
+                    uint8_t next;
+                    if (screens <= 2 || deltaX < 0) {
+                        next = (uint8_t)((screen + 1) % screens);
+                    } else {
+                        next = (uint8_t)((screen + screens - 1) % screens);
+                    }
                     const int8_t dir = deltaX < 0 ? 1 : -1;
+                    // Для входящего git-экрана всегда открываем первую строку.
+                    const uint8_t targetPage = next >= 2 ? 0 : page;
                     const bool animated = uiSlideStart(
-                        snapshot, page, currentWifiUiInfo(),
+                        snapshot, targetPage, currentWifiUiInfo(),
                         currentServerUiInfo(), now, next, dir,
                         pulseDismissAt
                     );
                     screen = next;
+                    if (next >= 2) {
+                        gitScroll = 0;
+                    }
                     lastPageSwitchAt = now;
                     if (!animated) {
                         // Нет второго буфера — переключаем экран мгновенно.
@@ -975,12 +1028,26 @@ void loop() {
                 // (новые события снова запускают анимацию).
                 pulseDismissAt = now;
                 dirty = true;
-                if (screen == 0 &&
-                    (uint32_t)(now - lastTouchAt) >= TOUCH_DEBOUNCE_MS) {
-                    lastTouchAt = now;
-                    const uint8_t pages = uiPageCount(snapshot);
-                    if (pages > 1) {
-                        page = (uint8_t)((page + 1) % pages);
+                if ((uint32_t)(now - lastTouchAt) >= TOUCH_DEBOUNCE_MS) {
+                    if (screen == 0) {
+                        lastTouchAt = now;
+                        const uint8_t pages = uiPageCount(snapshot);
+                        if (pages > 1) {
+                            page = (uint8_t)((page + 1) % pages);
+                            lastPageSwitchAt = now;
+                        }
+                    } else if (screen >= 2 &&
+                               screen - 2 < snapshot.git.repoCount) {
+                        lastTouchAt = now;
+                        const GitRepoInfo& repo = snapshot.git.repos[screen - 2];
+                        const uint8_t end = uiGitWindowEnd(repo, gitScroll);
+                        const uint8_t maxScroll = uiGitMaxScroll(repo);
+                        // Тап: следующая «страница» строк или возврат к началу.
+                        if (end < repo.rowCount && end <= maxScroll) {
+                            gitScroll = end;
+                        } else {
+                            gitScroll = 0;
+                        }
                         lastPageSwitchAt = now;
                     }
                 }
@@ -1001,7 +1068,8 @@ void loop() {
 
     if (!uiSlideActive()) {
         if (dirty || (uint32_t)(now - lastDrawAt) >= REDRAW_MS) {
-            uiDraw(tft, snapshot, page, currentWifiUiInfo(),
+            const uint8_t activePage = screen == 0 ? page : gitScroll;
+            uiDraw(tft, snapshot, activePage, currentWifiUiInfo(),
                    currentServerUiInfo(), now, screen, pulseDismissAt);
             lastDrawAt = now;
             lastPulseAt = now;

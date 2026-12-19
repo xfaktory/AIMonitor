@@ -108,6 +108,41 @@ def make_session(kind: str, index: int, now: str) -> dict:
     return session
 
 
+def make_git_payload(repo_count: int) -> dict:
+    """Синтетический блок "git" для проверки экранов деревьев без сервера."""
+    names = ["clineMonitor", "AIMonitor", "gitTree", "firmware", "MeasServer"]
+    repos: list[dict] = []
+    for index in range(max(0, min(5, repo_count))):
+        rows = [
+            {"h": "a1b2c3d", "s": "feat: деревья git на экране", "l": 0, "c": 0,
+             "f": 1 | 2 | 4, "d": "20.12 сб · 3", "b": "HEAD",
+             "g": [[0, 1, 0, 2, 0], [0, 1, 1, 2, 0]]},
+            {"h": "b2c3d4e", "s": "Merge branch 'feature'", "l": 1, "c": 1,
+             "f": 1, "b": "feature",
+             "g": [[1, 0, 2, 1, 0], [2, 1, 2, 2, 1]]},
+            {"h": "c3d4e5f", "s": "fix: вёрстка строк", "l": 0, "c": 0,
+             "f": 0, "b": "main",
+             "g": [[0, 0, 0, 1, 0], [2, 0, 2, 2, 1]]},
+            {"h": "d4e5f60", "s": "docs: протокол блока git", "l": 1, "c": 1,
+             "f": 4, "d": "19.12 пт · 3",
+             "g": [[2, 0, 2, 1, 1], [2, 1, 2, 2, 0]]},
+            {"h": "e5f6071", "s": "refactor: парсинг снимка", "l": 1, "c": 1,
+             "f": 0, "b": "dev", "g": [[2, 0, 2, 2, 0]]},
+            {"h": "f607182", "s": "chore: тесты дерева веток", "l": 0, "c": 2,
+             "f": 0, "g": [[2, 0, 2, 1, 0]]},
+            {"h": "0718293", "s": "initial commit", "l": 0, "c": 2,
+             "f": 4, "d": "18.12 чт · 1", "g": [[0, 0, 0, 1, 2]]},
+        ]
+        repos.append({
+            "name": names[index % len(names)],
+            "total": 12 + index,
+            "shown": len(rows),
+            "lanes": 2,
+            "rows": rows,
+        })
+    return {"depth_days": 14, "repos": repos}
+
+
 def build_snapshot(args: argparse.Namespace) -> dict:
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     active: list[dict] = []
@@ -140,6 +175,8 @@ def build_snapshot(args: argparse.Namespace) -> dict:
     }
     if args.ui:
         snapshot["ui"] = json.loads(args.ui)
+    if getattr(args, "git", 0) > 0:
+        snapshot["git"] = make_git_payload(args.git)
     return snapshot
 
 
@@ -154,6 +191,8 @@ def main() -> int:
     parser.add_argument("--cancel", type=int, default=0, help="отменённых")
     parser.add_argument("--ui", default=None,
                         help='JSON блока "ui", напр. {{"led":{{"brightness":96}}}}')
+    parser.add_argument("--git", type=int, default=0,
+                        help="репозиториев git в блоке \"git\" (0..5)")
     parser.add_argument("--interval", type=float, default=0.0,
                         help="период повторной отправки, с (0 — один раз)")
     parser.add_argument("--seconds", type=float, default=0.0,
