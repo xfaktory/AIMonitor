@@ -33,6 +33,8 @@ constexpr uint32_t REDRAW_MS = 1000;
 constexpr uint32_t AUTO_PAGE_MS = 5000;
 constexpr uint32_t TOUCH_DEBOUNCE_MS = 350;
 constexpr uint16_t SWIPE_MIN_PX = 60;
+// Порог начала перетаскивания списка git (палец сдвинулся по вертикали).
+constexpr uint16_t GIT_DRAG_START_PX = 8;
 constexpr uint32_t WIFI_POLL_MS = 2000;
 constexpr uint32_t WIFI_RETRY_MS = 30000;
 constexpr uint32_t SERVER_RETRY_MS = 30000;
@@ -71,7 +73,9 @@ uint32_t lastWifiRetryAt = 0;
 
 uint8_t page = 0;
 uint8_t screen = 0;  // 0 — сессии, 1 — статистика OpenCode Go, 2.. — git
-uint8_t gitScroll = 0;  // первая видимая строка текущего репозитория git
+uint16_t gitScrollPx = 0;  // прокрутка списка строк git (пиксели содержимого)
+uint16_t gitDragStartScroll = 0;  // прокрутка на момент начала перетаскивания
+bool gitDragActive = false;       // палец тянет список строк git
 uint32_t lastAliveAt = 0;
 uint32_t lastDrawAt = 0;
 uint32_t lastPageSwitchAt = 0;
@@ -727,14 +731,14 @@ void processSnapshotLine(const String& line, bool viaWifi) {
     const uint8_t screens = uiScreenCount(snapshot);
     if (screen >= screens) {
         screen = 0;
-        gitScroll = 0;
+        gitScrollPx = 0;
     } else if (screen >= 2) {
         const uint8_t repoIndex = (uint8_t)(screen - 2);
         if (repoIndex < snapshot.git.repoCount) {
-            const uint8_t maxScroll =
-                uiGitMaxScroll(snapshot.git.repos[repoIndex]);
-            if (gitScroll > maxScroll) {
-                gitScroll = maxScroll;
+            const uint16_t maxScroll =
+                uiGitMaxScrollPx(snapshot.git.repos[repoIndex]);
+            if (gitScrollPx > maxScroll) {
+                gitScrollPx = maxScroll;
             }
         }
     }
@@ -927,7 +931,7 @@ void loop() {
         snapshot.timedOut = true;
         incomingLine = "";
         page = 0;
-        gitScroll = 0;
+        gitScrollPx = 0;
         if (screen >= 2) {
             screen = 0;
         }
@@ -953,37 +957,47 @@ void loop() {
         if (!touchActive) {
             touchActive = true;
             touchHandled = false;
+            gitDragActive = false;
             touchStartX = touchX;
             touchStartY = touchY;
             touchLastX = touchX;
             touchLastY = touchY;
             touchStartAt = now;
+            gitDragStartScroll = gitScrollPx;
         }
         touchLastX = touchX;
         touchLastY = touchY;
-        if (!touchHandled && (uint32_t)(now - touchStartAt) >= 30) {
-            const int deltaX = (int)touchX - (int)touchStartX;
-            const int deltaY = (int)touchY - (int)touchStartY;
-            const int absX = deltaX < 0 ? -deltaX : deltaX;
-            const int absY = deltaY < 0 ? -deltaY : deltaY;
-            if (absY >= SWIPE_MIN_PX && absY > absX + 10) {
-                // Вертикальный свайп на экране репозитория — построчная
-                // прокрутка списка строк (вверх — к более новым, вниз — к старым).
-                if (screen >= 2 && screen - 2 < snapshot.git.repoCount) {
-                    touchHandled = true;
-                    const GitRepoInfo& repo = snapshot.git.repos[screen - 2];
-                    const uint8_t maxScroll = uiGitMaxScroll(repo);
-                    if (deltaY < 0) {
-                        if (gitScroll < maxScroll) {
-                            ++gitScroll;
-                        }
-                    } else if (gitScroll > 0) {
-                        --gitScroll;
-                    }
-                    lastPageSwitchAt = now;
+        const bool gitScreen =
+            screen >= 2 && (screen - 2) < snapshot.git.repoCount;
+        const int deltaX = (int)touchX - (int)touchStartX;
+        const int deltaY = (int)touchY - (int)touchStartY;
+        const int absX = deltaX < 0 ? -deltaX : deltaX;
+        const int absY = deltaY < 0 ? -deltaY : deltaY;
+        if (!touchHandled) {
+            if (gitScreen && !gitDragActive && absY > absX &&
+                absY >= GIT_DRAG_START_PX) {
+                // Палец повёл по вертикали — тянем список строк.
+                gitDragActive = true;
+            }
+            if (gitDragActive) {
+                // Перетаскивание: содержимое следует за пальцем (вверх —
+                // к более новым коммитам, вниз — к более старым).
+                const GitRepoInfo& repo = snapshot.git.repos[screen - 2];
+                const uint16_t maxScroll = uiGitMaxScrollPx(repo);
+                int target = (int)gitDragStartScroll - deltaY;
+                if (target < 0) {
+                    target = 0;
+                }
+                if (target > (int)maxScroll) {
+                    target = (int)maxScroll;
+                }
+                if ((uint16_t)target != gitScrollPx) {
+                    gitScrollPx = (uint16_t)target;
                     dirty = true;
                 }
-            } else if (absX >= SWIPE_MIN_PX && absX > absY + 10) {
+                lastPageSwitchAt = now;
+            } else if ((uint32_t)(now - touchStartAt) >= 30 &&
+                       absX >= SWIPE_MIN_PX && absX > absY + 10) {
                 touchHandled = true;
                 if (!uiSlideActive()) {
                     // Экраны: сессии (0), статистика Go (1), репозитории git (2..).
@@ -1006,7 +1020,7 @@ void loop() {
                     );
                     screen = next;
                     if (next >= 2) {
-                        gitScroll = 0;
+                        gitScrollPx = 0;
                     }
                     lastPageSwitchAt = now;
                     if (!animated) {
@@ -1019,7 +1033,22 @@ void loop() {
         }
     } else if (touchActive) {
         touchActive = false;
-        if (!touchHandled) {
+        const bool wasDrag = gitDragActive;
+        gitDragActive = false;
+        const int travelX = (int)touchLastX - (int)touchStartX;
+        const int travelY = (int)touchLastY - (int)touchStartY;
+        const int absTravelX = travelX < 0 ? -travelX : travelX;
+        const int absTravelY = travelY < 0 ? -travelY : travelY;
+        // Палец дрогнул меньше порога перетаскивания — это тап: случайную
+        // микропрокрутку отменяем, чтобы тап-листание не терялось.
+        const bool tapLike = !wasDrag ||
+            (absTravelX < GIT_DRAG_START_PX &&
+             absTravelY < GIT_DRAG_START_PX);
+        if (wasDrag && tapLike) {
+            gitScrollPx = gitDragStartScroll;
+            dirty = true;
+        }
+        if (!touchHandled && tapLike) {
             const uint32_t duration = now - touchStartAt;
             const int deltaX = (int)touchLastX - (int)touchStartX;
             const int absX = deltaX < 0 ? -deltaX : deltaX;
@@ -1040,13 +1069,18 @@ void loop() {
                                screen - 2 < snapshot.git.repoCount) {
                         lastTouchAt = now;
                         const GitRepoInfo& repo = snapshot.git.repos[screen - 2];
-                        const uint8_t end = uiGitWindowEnd(repo, gitScroll);
-                        const uint8_t maxScroll = uiGitMaxScroll(repo);
+                        const uint8_t top = uiGitTopRow(repo, gitScrollPx);
+                        const uint8_t end = uiGitWindowEnd(repo, top);
+                        const uint16_t maxScroll = uiGitMaxScrollPx(repo);
                         // Тап: следующая «страница» строк или возврат к началу.
-                        if (end < repo.rowCount && end <= maxScroll) {
-                            gitScroll = end;
+                        if (end < repo.rowCount && gitScrollPx < maxScroll) {
+                            uint16_t target = uiGitRowOffset(repo, end);
+                            if (target > maxScroll) {
+                                target = maxScroll;
+                            }
+                            gitScrollPx = target;
                         } else {
-                            gitScroll = 0;
+                            gitScrollPx = 0;
                         }
                         lastPageSwitchAt = now;
                     }
@@ -1068,7 +1102,7 @@ void loop() {
 
     if (!uiSlideActive()) {
         if (dirty || (uint32_t)(now - lastDrawAt) >= REDRAW_MS) {
-            const uint8_t activePage = screen == 0 ? page : gitScroll;
+            const uint16_t activePage = screen == 0 ? page : gitScrollPx;
             uiDraw(tft, snapshot, activePage, currentWifiUiInfo(),
                    currentServerUiInfo(), now, screen, pulseDismissAt);
             lastDrawAt = now;

@@ -853,6 +853,55 @@ void clearGitRepo(GitRepoInfo& repo) {
     repo.rowCount = 0;
 }
 
+// Добавляет сегмент графа строки с ограничением координат и цвета.
+// Координаты X — в полу-дорожках (lane * 2), Y: 0 верх, 1 центр, 2 низ.
+void appendGitSegment(GitCommitInfo& commit, int xa, int ya, int xb, int yb,
+                      int color) {
+    if (commit.segCount >= UI_MAX_GIT_SEGMENTS) {
+        return;
+    }
+    const int maxHalf = (UI_MAX_GIT_LANES - 1) * 2;
+    if (xa < 0) xa = 0;
+    if (xa > maxHalf) xa = maxHalf;
+    if (xb < 0) xb = 0;
+    if (xb > maxHalf) xb = maxHalf;
+    GitSegmentInfo& seg = commit.segs[commit.segCount++];
+    seg.xa = (uint8_t)xa;
+    seg.ya = (uint8_t)(ya == 0 ? 0 : 1);
+    seg.xb = (uint8_t)xb;
+    seg.yb = (uint8_t)(yb >= 2 ? 2 : 1);
+    if (color < -1) color = -1;
+    if (color > 9) color = 9;
+    seg.color = (int8_t)color;
+}
+
+// Сегменты графа строки (поле "g"). Основной формат сервера — плоский поток
+// пятёрок [xa, ya, xb, yb, color]; вложенные массивы (прежний формат)
+// тоже принимаем, чтобы линии графа не терялись при рассинхроне версий.
+void readGitSegments(JsonArray graph, GitCommitInfo& commit) {
+    commit.segCount = 0;
+    if (graph.isNull() || graph.size() < 5) {
+        return;
+    }
+    if (graph[0].is<JsonArray>()) {
+        for (JsonArray seg : graph) {
+            if (seg.size() < 5) {
+                continue;
+            }
+            appendGitSegment(commit, seg[0] | 0, seg[1] | 0, seg[2] | 0,
+                             seg[3] | 0, seg[4] | -1);
+        }
+        return;
+    }
+    const size_t count = graph.size() / 5;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t base = i * 5;
+        appendGitSegment(commit, graph[base] | 0, graph[base + 1] | 0,
+                         graph[base + 2] | 0, graph[base + 3] | 0,
+                         graph[base + 4] | -1);
+    }
+}
+
 void readGitCommit(JsonObject item, GitCommitInfo& commit) {
     // Очистка на месте: временный GitCommitInfo тоже не создаём.
     commit.hash = item["h"] | "";
@@ -869,41 +918,7 @@ void readGitCommit(JsonObject item, GitCommitInfo& commit) {
     commit.lane = (uint8_t)lane;
     commit.color = (int8_t)(item["c"] | -1);
     commit.flags = (uint8_t)(item["f"] | 0);
-    // Сегменты графа строки: плоский массив по 5 чисел
-    // [xa, ya, xb, yb, color] в полу-дорожках.
-    commit.segCount = 0;
-    JsonArray graph = item["g"].as<JsonArray>();
-    if (!graph.isNull()) {
-        int values[5] = {0, 0, 0, 0, -1};
-        uint8_t slot = 0;
-        for (JsonVariant value : graph) {
-            values[slot] = value.as<int>();
-            ++slot;
-            if (slot < 5) {
-                continue;
-            }
-            slot = 0;
-            if (commit.segCount >= UI_MAX_GIT_SEGMENTS) {
-                continue;
-            }
-            const int maxHalf = (UI_MAX_GIT_LANES - 1) * 2;
-            GitSegmentInfo& seg = commit.segs[commit.segCount++];
-            int xa = values[0];
-            int xb = values[2];
-            if (xa < 0) xa = 0;
-            if (xa > maxHalf) xa = maxHalf;
-            if (xb < 0) xb = 0;
-            if (xb > maxHalf) xb = maxHalf;
-            seg.xa = (uint8_t)xa;
-            seg.ya = (uint8_t)(values[1] == 0 ? 0 : 1);
-            seg.xb = (uint8_t)xb;
-            seg.yb = (uint8_t)(values[3] >= 2 ? 2 : 1);
-            int color = values[4];
-            if (color < -1) color = -1;
-            if (color > 9) color = 9;
-            seg.color = (int8_t)color;
-        }
-    }
+    readGitSegments(item["g"].as<JsonArray>(), commit);
 }
 
 void clearGitInfo(GitInfo& git) {
@@ -1344,13 +1359,7 @@ uint8_t uiScreenCount(const MonitorSnapshot& snapshot) {
 
 namespace {
 
-constexpr int GIT_DAY_H = 22;
-constexpr int GIT_ROW_H = 38;
-constexpr int GIT_AREA_TOP = 92;
-constexpr int GIT_AREA_BOTTOM = 432;
 constexpr int GIT_MAX_VISIBLE_ROWS = 8;
-constexpr int GIT_LANE_STEP = 14;
-constexpr int GIT_GRAPH_X = 18;
 
 // Конец окна строк, начинающегося со start: сколько строк помещается на
 // экран по высоте (день-заголовок 22 px, строка коммита 38 px) и не больше
@@ -1364,10 +1373,10 @@ uint8_t gitWindowEnd(const GitRepoInfo& repo, uint8_t start) {
     uint8_t index = start;
     while (index < repo.rowCount) {
         const GitCommitInfo& row = repo.rows[index];
-        const int height = GIT_ROW_H +
-            ((row.flags & GIT_FLAG_DAY) ? GIT_DAY_H : 0);
+        const int height = UI_GIT_ROW_H +
+            ((row.flags & GIT_FLAG_DAY) ? UI_GIT_DAY_H : 0);
         if (rows > 0 &&
-            (used + height > GIT_AREA_BOTTOM - GIT_AREA_TOP ||
+            (used + height > UI_GIT_VIEWPORT_H ||
              rows >= GIT_MAX_VISIBLE_ROWS)) {
             break;
         }
@@ -1378,22 +1387,57 @@ uint8_t gitWindowEnd(const GitRepoInfo& repo, uint8_t start) {
     return index;
 }
 
+uint16_t gitRowHeight(const GitCommitInfo& row) {
+    return (uint16_t)(UI_GIT_ROW_H +
+                      ((row.flags & GIT_FLAG_DAY) ? UI_GIT_DAY_H : 0));
+}
+
 }  // namespace
+
+uint16_t uiGitRowOffset(const GitRepoInfo& repo, uint8_t row) {
+    uint16_t offset = 0;
+    const uint8_t limit = row < repo.rowCount ? row : repo.rowCount;
+    for (uint8_t i = 0; i < limit; ++i) {
+        offset = (uint16_t)(offset + gitRowHeight(repo.rows[i]));
+    }
+    return offset;
+}
+
+uint16_t uiGitContentHeight(const GitRepoInfo& repo) {
+    return uiGitRowOffset(repo, repo.rowCount);
+}
+
+uint16_t uiGitMaxScrollPx(const GitRepoInfo& repo) {
+    const uint16_t content = uiGitContentHeight(repo);
+    return content > UI_GIT_VIEWPORT_H
+        ? (uint16_t)(content - UI_GIT_VIEWPORT_H)
+        : 0;
+}
+
+uint8_t uiGitTopRow(const GitRepoInfo& repo, uint16_t scrollPx) {
+    uint16_t offset = 0;
+    for (uint8_t i = 0; i < repo.rowCount; ++i) {
+        const uint16_t next =
+            (uint16_t)(offset + gitRowHeight(repo.rows[i]));
+        if (scrollPx < next) {
+            return i;
+        }
+        offset = next;
+    }
+    return repo.rowCount > 0 ? (uint8_t)(repo.rowCount - 1) : 0;
+}
 
 uint8_t uiGitWindowEnd(const GitRepoInfo& repo, uint8_t start) {
     return gitWindowEnd(repo, start);
 }
 
-uint8_t uiGitMaxScroll(const GitRepoInfo& repo) {
-    if (repo.rowCount <= 1) {
+uint8_t uiGitVisibleEnd(const GitRepoInfo& repo, uint16_t scrollPx) {
+    if (repo.rowCount == 0) {
         return 0;
     }
-    for (uint8_t start = 0; start + 1 < repo.rowCount; ++start) {
-        if (gitWindowEnd(repo, start) >= repo.rowCount) {
-            return start;
-        }
-    }
-    return (uint8_t)(repo.rowCount - 1);
+    const uint16_t bottom =
+        (uint16_t)(scrollPx + UI_GIT_VIEWPORT_H - 1);
+    return (uint8_t)(uiGitTopRow(repo, bottom) + 1);
 }
 
 void uiResetSnapshot(MonitorSnapshot& snapshot) {
@@ -1443,7 +1487,7 @@ void drawTopBar(lgfx::LovyanGFX* gfx, const WifiUiInfo& wifi,
 }
 
 void drawFooter(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
-                uint8_t page, uint8_t pages, uint8_t screen, uint32_t nowMs) {
+                uint16_t page, uint8_t pages, uint8_t screen, uint32_t nowMs) {
     const bool fresh = snapshot.valid &&
         (nowMs - snapshot.receivedAt < LINK_TIMEOUT_MS);
     const bool stale = snapshot.valid && !fresh;
@@ -1468,11 +1512,11 @@ void drawFooter(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                         FOOTER_Y + FOOTER_LINE_H);
     } else if (screen >= 2 && screen - 2 < snapshot.git.repoCount) {
         const GitRepoInfo& repo = snapshot.git.repos[screen - 2];
-        const uint8_t end = uiGitWindowEnd(repo, page);
-        gfx->drawString(end < repo.rowCount ? "тап" : "свайп", 12,
-                        FOOTER_Y + FOOTER_LINE_H);
+        const uint8_t top = uiGitTopRow(repo, page);
+        const uint8_t end = uiGitVisibleEnd(repo, page);
+        gfx->drawString("свайп", 12, FOOTER_Y + FOOTER_LINE_H);
         if (repo.rowCount > 0) {
-            const String pageText = String((unsigned)(page + 1)) + "-" +
+            const String pageText = String((unsigned)(top + 1)) + "-" +
                                     String((unsigned)end) + " из " +
                                     String((unsigned long)repo.rowCount);
             const int pageW = gfx->textWidth(pageText.c_str());
@@ -1660,15 +1704,64 @@ void drawGoScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     (void)nowMs;
 }
 
+namespace {
+
+constexpr int GIT_LANE_STEP = 14;
+constexpr int GIT_GRAPH_X = 18;
+
+// Линия графа толщиной 2 px: вертикаль/горизонталь — прямоугольником,
+// наклонная — шагами по длинной оси блоками 2x2 (непрерывно, без «лесенок»).
+void drawGitLine(lgfx::LovyanGFX* gfx, int x0, int y0, int x1, int y1,
+                 uint16_t color) {
+    const int dx = x1 - x0;
+    const int dy = y1 - y0;
+    const int adx = dx < 0 ? -dx : dx;
+    const int ady = dy < 0 ? -dy : dy;
+    if (adx == 0) {
+        const int top = y0 < y1 ? y0 : y1;
+        gfx->fillRect(x0 - 1, top, 2, ady + 1, color);
+        return;
+    }
+    if (ady == 0) {
+        const int left = x0 < x1 ? x0 : x1;
+        gfx->fillRect(left, y0 - 1, adx + 1, 2, color);
+        return;
+    }
+    const int steps = adx >= ady ? adx : ady;
+    for (int i = 0; i <= steps; ++i) {
+        const int x = x0 + (dx * i) / steps;
+        const int y = y0 + (dy * i) / steps;
+        gfx->fillRect(x - 1, y - 1, 2, 2, color);
+    }
+}
+
+// Продолжения линий сквозь полосу заголовка дня: нижние концы сегментов
+// строки (yb == 2).
+void gitCarrySegments(const GitCommitInfo& row, uint8_t* xs, int8_t* colors,
+                      uint8_t& count) {
+    count = 0;
+    for (uint8_t s = 0; s < row.segCount; ++s) {
+        const GitSegmentInfo& seg = row.segs[s];
+        if (seg.yb != 2 || count >= UI_MAX_GIT_SEGMENTS * 2) {
+            continue;
+        }
+        xs[count] = seg.xb;
+        colors[count] = seg.color;
+        ++count;
+    }
+}
+
+}  // namespace
+
 // Экран дерева веток git одного репозитория (screen >= 2).
-// page — индекс первой строки окна (построчная прокрутка свайпом).
+// scrollPx — смещение содержимого списка в пикселях (перетаскивание пальцем).
 void drawGitScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
-                   uint8_t repoIndex, uint8_t page, uint32_t nowMs) {
+                   uint8_t repoIndex, uint16_t scrollPx, uint32_t nowMs) {
     if (repoIndex >= snapshot.git.repoCount) {
         drawCentered(gfx, "GIT", 165, COLOR_ACCENT, titleFont());
         drawCentered(gfx, "Репозиторий не настроен", 205, COLOR_TEXT,
                      titleFont());
-        (void)page;
+        (void)scrollPx;
         (void)nowMs;
         return;
     }
@@ -1687,7 +1780,7 @@ void drawGitScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
         }
         gfx->drawString(clipText(gfx, error, UI_SCREEN_W - 24).c_str(), 12, 104);
         drawCentered(gfx, "проверьте путь на ПК", 260, COLOR_MUTED);
-        (void)page;
+        (void)scrollPx;
         (void)nowMs;
         return;
     }
@@ -1703,17 +1796,17 @@ void drawGitScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     if (repo.rowCount == 0) {
         drawCentered(gfx, "За 14 дней коммитов нет", 220, COLOR_TEXT,
                      titleFont());
-        (void)page;
+        (void)scrollPx;
         (void)nowMs;
         return;
     }
 
-    uint8_t start = page;
-    const uint8_t maxScroll = uiGitMaxScroll(repo);
-    if (start > maxScroll) {
-        start = maxScroll;
+    uint16_t scroll = scrollPx;
+    const uint16_t maxScroll = uiGitMaxScrollPx(repo);
+    if (scroll > maxScroll) {
+        scroll = maxScroll;
     }
-    const uint8_t end = gitWindowEnd(repo, start);
+    const uint8_t start = uiGitTopRow(repo, scroll);
 
     const int laneStep = GIT_LANE_STEP;
     const int graphX = GIT_GRAPH_X;
@@ -1721,35 +1814,46 @@ void drawGitScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
     if (textX > 120) {
         textX = 120;
     }
-    // Продолжение линий предыдущей строки сквозь заголовок дня.
+    // Продолжение линий предыдущей строки сквозь заголовок дня. Если список
+    // прокручен в середину, предыдущая строка не рисовалась — берём её
+    // сегменты напрямую.
     uint8_t carryCount = 0;
     uint8_t carryX[UI_MAX_GIT_SEGMENTS * 2] = {0};
     int8_t carryColor[UI_MAX_GIT_SEGMENTS * 2] = {-1};
+    if (start > 0) {
+        gitCarrySegments(repo.rows[start - 1], carryX, carryColor, carryCount);
+    }
 
-    int y = GIT_AREA_TOP;
-    for (uint8_t i = start; i < end; ++i) {
+    // Строки рисуем только в области списка: при прокрутке крайние строки
+    // обрезаются по границам 92..432 и не залезают на шапку и футер.
+    gfx->setClipRect(0, UI_GIT_AREA_TOP, UI_SCREEN_W, UI_GIT_VIEWPORT_H);
+    int y = UI_GIT_AREA_TOP - (int)(scroll - uiGitRowOffset(repo, start));
+    for (uint8_t i = start; i < repo.rowCount; ++i) {
+        if (y >= UI_GIT_AREA_BOTTOM) {
+            break;
+        }
         const GitCommitInfo& row = repo.rows[i];
         if (row.flags & GIT_FLAG_DAY) {
-            gfx->fillRect(0, y, UI_SCREEN_W, GIT_DAY_H, COLOR_DAY_HEADER);
+            gfx->fillRect(0, y, UI_SCREEN_W, UI_GIT_DAY_H, COLOR_DAY_HEADER);
             for (uint8_t s = 0; s < carryCount; ++s) {
                 const uint16_t c =
                     (carryColor[s] >= 0 && carryColor[s] < 10)
                         ? GIT_PALETTE[(uint8_t)carryColor[s]]
                         : COLOR_GIT_DEFAULT;
                 const int x = graphX + ((int)carryX[s] * laneStep) / 2;
-                gfx->fillRect(x - 1, y, 2, GIT_DAY_H, c);
+                gfx->fillRect(x - 1, y, 2, UI_GIT_DAY_H, c);
             }
             useBody(gfx, COLOR_ACCENT);
             gfx->drawString(
                 clipText(gfx, row.day, UI_SCREEN_W - 24).c_str(), 12, y + 2);
-            y += GIT_DAY_H;
+            y += UI_GIT_DAY_H;
         }
-        if (((i - start) % 2) == 1) {
-            gfx->fillRect(0, y, UI_SCREEN_W, GIT_ROW_H, COLOR_DETAILS);
+        if ((i % 2) == 1) {
+            gfx->fillRect(0, y, UI_SCREEN_W, UI_GIT_ROW_H, COLOR_DETAILS);
         }
         // Сегменты графа строки: связи с родителями (слияния и ветвления)
         // и продолжения линий сквозь строку.
-        carryCount = 0;
+        gitCarrySegments(row, carryX, carryColor, carryCount);
         for (uint8_t s = 0; s < row.segCount; ++s) {
             const GitSegmentInfo& seg = row.segs[s];
             const uint16_t c = (seg.color >= 0 && seg.color < 10)
@@ -1757,23 +1861,14 @@ void drawGitScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
                 : COLOR_GIT_DEFAULT;
             const int xs = graphX + ((int)seg.xa * laneStep) / 2;
             const int xe = graphX + ((int)seg.xb * laneStep) / 2;
-            const int ys = y + (seg.ya == 0 ? 0 : GIT_ROW_H / 2);
-            const int ye = y + (seg.yb == 2 ? GIT_ROW_H : GIT_ROW_H / 2);
-            if (xs == xe) {
-                gfx->fillRect(xs - 1, ys, 2, ye - ys, c);
-            } else {
-                gfx->drawWideLine(xs, ys, xe, ye, 1.0f, c);
-            }
-            if (seg.yb == 2 && carryCount < UI_MAX_GIT_SEGMENTS * 2) {
-                carryX[carryCount] = seg.xb;
-                carryColor[carryCount] = seg.color;
-                ++carryCount;
-            }
+            const int ys = y + (seg.ya == 0 ? 0 : UI_GIT_ROW_H / 2);
+            const int ye = y + (seg.yb == 2 ? UI_GIT_ROW_H : UI_GIT_ROW_H / 2);
+            drawGitLine(gfx, xs, ys, xe, ye, c);
         }
         const uint16_t color = (row.color >= 0 && row.color < 10)
             ? GIT_PALETTE[(uint8_t)row.color]
             : COLOR_GIT_DEFAULT;
-        const int cy = y + GIT_ROW_H / 2;
+        const int cy = y + UI_GIT_ROW_H / 2;
         const int x = graphX + (int)row.lane * laneStep;
         if (row.flags & GIT_FLAG_HEAD) {
             gfx->drawCircle(x, cy, (row.flags & GIT_FLAG_MERGE) ? 8 : 7,
@@ -1798,15 +1893,16 @@ void drawGitScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
         gfx->drawString(
             clipText(gfx, row.subject, UI_SCREEN_W - 12 - textX).c_str(),
             textX, y + 19);
-        y += GIT_ROW_H;
+        y += UI_GIT_ROW_H;
     }
+    gfx->clearClipRect();
     (void)nowMs;
 }
 
 // Полный кадр экрана в gfx (спрайт или дисплей напрямую).
 // screen: 0 — карточки сессий, 1 — статистика OpenCode Go, 2.. — git.
 void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
-                  uint8_t page, const WifiUiInfo& wifi,
+                  uint16_t page, const WifiUiInfo& wifi,
                   const ServerUiInfo& server, uint32_t nowMs, uint8_t screen,
                   uint32_t dismissAt) {
     gfx->fillScreen(COLOR_BG);
@@ -1820,7 +1916,7 @@ void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
         return;
     }
     if (screen >= 2) {
-        // page — первая строка окна текущего репозитория (gitScroll).
+        // page — смещение прокрутки списка строк текущего репозитория (px).
         drawGitScreen(gfx, snapshot, (uint8_t)(screen - 2), page, nowMs);
         drawFooter(gfx, snapshot, page, pages, screen, nowMs);
         return;
@@ -1865,7 +1961,8 @@ void renderScreen(lgfx::LovyanGFX* gfx, const MonitorSnapshot& snapshot,
             drawCentered(gfx, subtitle, 226, COLOR_MUTED);
             drawCentered(gfx, "Cline Monitor по Wi-Fi", 250, COLOR_ACCENT);
         } else {
-            const uint8_t first = page * UI_PAGE_SIZE;
+            const uint8_t first =
+                (uint8_t)((uint8_t)page * UI_PAGE_SIZE);
             for (uint8_t slot = 0; slot < UI_PAGE_SIZE; ++slot) {
                 const uint8_t index = first + slot;
                 if (index >= snapshot.sessionCount) {
@@ -1936,7 +2033,7 @@ void pushSlideFrame(LGFX_SC01Plus& tft, int32_t xIn) {
 }  // namespace
 
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
-            uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
+            uint16_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
             uint32_t nowMs, uint8_t screen, uint32_t dismissAt) {
     const bool spriteReady = ensureCanvas();
     if (!spriteReady) {
@@ -1980,7 +2077,7 @@ bool uiSlideActive() {
     return slideActive;
 }
 
-bool uiSlideStart(const MonitorSnapshot& snapshot, uint8_t page,
+bool uiSlideStart(const MonitorSnapshot& snapshot, uint16_t page,
                   const WifiUiInfo& wifi, const ServerUiInfo& server,
                   uint32_t nowMs, uint8_t screen, int8_t dir,
                   uint32_t dismissAt) {

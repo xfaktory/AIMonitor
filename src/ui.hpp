@@ -16,6 +16,14 @@
 #define GIT_FLAG_MERGE 1
 #define GIT_FLAG_HEAD 2
 #define GIT_FLAG_DAY 4
+// Геометрия экрана дерева git: область списка 92..432 (под шапкой и над
+// футером), полоса заголовка дня 22 px, строка коммита 38 px. Прокрутка
+// списка — в пикселях содержимого (перетаскивание пальцем вверх/вниз).
+#define UI_GIT_DAY_H 22
+#define UI_GIT_ROW_H 38
+#define UI_GIT_AREA_TOP 92
+#define UI_GIT_AREA_BOTTOM 432
+#define UI_GIT_VIEWPORT_H (UI_GIT_AREA_BOTTOM - UI_GIT_AREA_TOP)
 #define UI_PAGE_SIZE 4
 #define UI_SCREEN_W 320
 #define UI_SCREEN_H 480
@@ -270,12 +278,26 @@ uint8_t uiPageCount(const MonitorSnapshot& snapshot);
 // Количество экранов: 0 — сессии, 1 — статистика Go, 2.. — репозитории git.
 uint8_t uiScreenCount(const MonitorSnapshot& snapshot);
 
-// Построчная прокрутка экрана git: end-индекс (не включая) окна строк,
-// начинающегося со start и помещающегося на экран.
+// Прокрутка экрана git — в пикселях содержимого (перетаскивание пальцем).
+// uiGitContentHeight — суммарная высота всех строк (с заголовками дней).
+uint16_t uiGitContentHeight(const GitRepoInfo& repo);
+
+// Максимальное смещение прокрутки; 0, если всё содержимое на экране.
+uint16_t uiGitMaxScrollPx(const GitRepoInfo& repo);
+
+// Смещение верха строки row от начала содержимого (в пикселях).
+uint16_t uiGitRowOffset(const GitRepoInfo& repo, uint8_t row);
+
+// Индекс первой видимой строки при смещении scrollPx.
+uint8_t uiGitTopRow(const GitRepoInfo& repo, uint16_t scrollPx);
+
+// end-индекс (не включая) окна строк, начинающегося со start и
+// помещающегося на экран: тап по экрану листает такие «страницы» строк.
 uint8_t uiGitWindowEnd(const GitRepoInfo& repo, uint8_t start);
 
-// Максимальный индекс первой строки окна (построчная прокрутка свайпом).
-uint8_t uiGitMaxScroll(const GitRepoInfo& repo);
+// end-индекс (не включая) строк, реально видимых при прокрутке scrollPx
+// (для диапазона «N-M из T» в футере, с учётом частично видимых строк).
+uint8_t uiGitVisibleEnd(const GitRepoInfo& repo, uint16_t scrollPx);
 
 // true, если полноэкранный буфер создан в PSRAM (диагностика).
 bool uiCanvasActive();
@@ -297,17 +319,19 @@ void uiPulseDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
                  uint8_t page, uint32_t nowMs, uint32_t dismissAt);
 
 // Рисует экран в полноэкранный sprite (PSRAM) либо напрямую.
-// screen: 0 — карточки сессий, 1 — статистика OpenCode Go.
+// screen: 0 — карточки сессий, 1 — статистика OpenCode Go, 2.. — git.
+// page: для сессий — страница карточек, для экранов git — смещение
+// прокрутки списка строк в пикселях.
 // dismissAt: тап-приглушение пульсации (события старше него не пульсируют).
 void uiDraw(LGFX_SC01Plus& tft, const MonitorSnapshot& snapshot,
-            uint8_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
+            uint16_t page, const WifiUiInfo& wifi, const ServerUiInfo& server,
             uint32_t nowMs, uint8_t screen = 0, uint32_t dismissAt = 0);
 
 // Плавный переход между экранами (горизонтальный слайд).
 // dir: +1 — новый экран въезжает справа (свайп влево), -1 — слева.
 // uiSlideStart сохраняет текущий кадр во втором буфере и рисует целевой экран.
 // false — анимация недоступна (нет второго буфера), нужна обычная перерисовка.
-bool uiSlideStart(const MonitorSnapshot& snapshot, uint8_t page,
+bool uiSlideStart(const MonitorSnapshot& snapshot, uint16_t page,
                   const WifiUiInfo& wifi, const ServerUiInfo& server,
                   uint32_t nowMs, uint8_t screen, int8_t dir,
                   uint32_t dismissAt = 0);
